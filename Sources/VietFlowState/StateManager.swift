@@ -11,6 +11,7 @@ import Combine
 import AppKit
 import CoreGraphics
 import ServiceManagement
+import os
 import VietFlowEngine
 
 public enum InputMode: String, CaseIterable, Codable, Sendable {
@@ -102,6 +103,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var automaticallyCheckForUpdates: Bool
     public var lastUpdateCheckDate: Date?
     public var adaptiveLearningEnabled: Bool
+    public var diagnosticDebugLoggingEnabled: Bool
     
     public static let `default` = AppSettings()
     
@@ -120,7 +122,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         blacklistedBundleIdentifiers: [String] = [],
         automaticallyCheckForUpdates: Bool = true,
         lastUpdateCheckDate: Date? = nil,
-        adaptiveLearningEnabled: Bool = true
+        adaptiveLearningEnabled: Bool = true,
+        diagnosticDebugLoggingEnabled: Bool = false
     ) {
         self.inputMode = inputMode
         self.inputMethod = inputMethod
@@ -137,6 +140,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.automaticallyCheckForUpdates = automaticallyCheckForUpdates
         self.lastUpdateCheckDate = lastUpdateCheckDate
         self.adaptiveLearningEnabled = adaptiveLearningEnabled
+        self.diagnosticDebugLoggingEnabled = diagnosticDebugLoggingEnabled
     }
     
     public mutating func resetToDefaults() {
@@ -159,6 +163,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case automaticallyCheckForUpdates
         case lastUpdateCheckDate
         case adaptiveLearningEnabled
+        case diagnosticDebugLoggingEnabled
     }
     
     public init(from decoder: Decoder) throws {
@@ -178,6 +183,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.automaticallyCheckForUpdates = try container.decodeIfPresent(Bool.self, forKey: .automaticallyCheckForUpdates) ?? true
         self.lastUpdateCheckDate = try container.decodeIfPresent(Date.self, forKey: .lastUpdateCheckDate)
         self.adaptiveLearningEnabled = try container.decodeIfPresent(Bool.self, forKey: .adaptiveLearningEnabled) ?? true
+        self.diagnosticDebugLoggingEnabled = try container.decodeIfPresent(Bool.self, forKey: .diagnosticDebugLoggingEnabled) ?? false
     }
 }
 
@@ -342,12 +348,94 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
         }
     }
 
+    @Published public var diagnosticDebugLoggingEnabled: Bool = false {
+        didSet {
+            settings.diagnosticDebugLoggingEnabled = diagnosticDebugLoggingEnabled
+            DiagnosticLogger.shared.isDebugDiagnosticEnabled = diagnosticDebugLoggingEnabled
+            saveSettings()
+            if oldValue != diagnosticDebugLoggingEnabled {
+                DiagnosticLogger.shared.info(.lifecycle, "Debug diagnostic logging set enabled=\(diagnosticDebugLoggingEnabled)")
+            }
+        }
+    }
+
     @Published public var adaptiveLoggedPatternsCount: Int = 0
     @Published public var adaptiveActiveRulesCount: Int = 0
+    @Published public var adaptivePendingRulesCount: Int = 0
+    @Published public var adaptivePendingRules: [LearnedRule] = []
+    @Published public var adaptiveActiveRules: [LearnedRule] = []
 
     public func refreshAdaptiveLearningCounts() {
         adaptiveLoggedPatternsCount = AdaptiveLearningManager.shared.loggedPatternsCount
         adaptiveActiveRulesCount = AdaptiveLearningManager.shared.activeRulesCount
+        adaptivePendingRulesCount = AdaptiveLearningManager.shared.pendingRulesCount
+        adaptivePendingRules = AdaptiveLearningManager.shared.pendingRules
+        adaptiveActiveRules = AdaptiveLearningManager.shared.activeRules
+    }
+
+    public func approveAdaptiveRule(id: String) {
+        AdaptiveLearningManager.shared.approveRule(id: id)
+        refreshAdaptiveLearningCounts()
+    }
+
+    public func rejectAdaptiveRule(id: String) {
+        AdaptiveLearningManager.shared.rejectRule(id: id)
+        refreshAdaptiveLearningCounts()
+    }
+
+    public func setAdaptiveRuleEnabled(id: String, enabled: Bool) {
+        AdaptiveLearningManager.shared.setRuleEnabled(id: id, enabled: enabled)
+        refreshAdaptiveLearningCounts()
+    }
+
+    public func deleteAdaptiveRule(id: String) {
+        AdaptiveLearningManager.shared.deleteRule(id: id)
+        refreshAdaptiveLearningCounts()
+    }
+
+    public var diagnosticLogDirectoryOpener: ((URL) -> Void)? = nil
+
+    public func openDiagnosticLogDirectory() {
+        DiagnosticLogger.shared.ensureLogDirectoryExists()
+        DiagnosticLogger.shared.flushSync()
+        let dirURL = DiagnosticLogger.shared.logDirectoryURL
+        if let customOpener = diagnosticLogDirectoryOpener {
+            customOpener(dirURL)
+            return
+        }
+        NSWorkspace.shared.open(dirURL)
+    }
+
+    private static let spellCheckCacheLock = OSAllocatedUnfairLock<[String: Bool]>(initialState: [:])
+
+    /// Installs macOS NSSpellChecker English dictionary validation into AdaptiveLearningManager
+    /// so valid English words (e.g. "all", "cash", "plan") are never recorded as personal typos.
+    public static func installSystemEnglishDictionaryValidator() {
+        AdaptiveLearningManager.systemEnglishWordValidator = { word in
+            let lower = word.lowercased()
+            if let cached = spellCheckCacheLock.withLock({ $0[lower] }) {
+                return cached
+            }
+            guard Thread.isMainThread else {
+                return false
+            }
+            let range = NSSpellChecker.shared.checkSpelling(
+                of: lower,
+                startingAt: 0,
+                language: "en",
+                wrap: false,
+                inSpellDocumentWithTag: 0,
+                wordCount: nil
+            )
+            let isValid = (range.location == NSNotFound)
+            spellCheckCacheLock.withLock { cache in
+                if cache.count > 4096 {
+                    cache.removeAll(keepingCapacity: true)
+                }
+                cache[lower] = isValid
+            }
+            return isValid
+        }
     }
 
     public static let textEditBundleIdentifier = "com.apple.TextEdit"
@@ -440,6 +528,7 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
     private var workspaceObserver: NSObjectProtocol?
     
     public init(inputSourceManager: InputSourceManaging = SystemInputSourceManager.shared) {
+        Self.installSystemEnglishDictionaryValidator()
         self.inputSourceManager = inputSourceManager
         loadSettings()
         setupInputSourceObservation()
@@ -468,9 +557,21 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
         handleInputSourceChanged(newSourceID: sourceID, isForeign: isForeign)
     }
     
+    /// Fast hot-path input source check for EventTap keyDown: uses cached input source
+    /// to avoid per-keystroke Carbon TIS syscalls while staying responsive to notifications and polls.
+    public func checkInputSourceForKeystroke() {
+        guard autoSwitchOnForeignInputSource else { return }
+        let current = inputSourceManager.refreshCurrentInputSourceIfNeeded()
+        applyPolledInputSource(current)
+    }
+
     public func checkInputSourceSynchronously() {
         guard autoSwitchOnForeignInputSource else { return }
         let current = inputSourceManager.refreshCurrentInputSource()
+        applyPolledInputSource(current)
+    }
+
+    private func applyPolledInputSource(_ current: (sourceID: String, isForeign: Bool)) {
         guard !current.sourceID.isEmpty else { return }
         
         // If we are waiting for a programmatic Latin switch, ignore stale foreign source
@@ -762,6 +863,7 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
                 if let savedMode = perAppModes[bundleId] {
                     if self.currentInputMode != savedMode {
                         self.currentInputMode = savedMode
+                        DiagnosticLogger.shared.info(.lifecycle, "Per-app mode restored app=\(bundleId) mode=\(savedMode.rawValue)")
                     }
                     savedPreForeignMode = savedMode
                 } else {
@@ -796,6 +898,7 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
                 }
             } catch {
                 NSLog("VietFlow: Failed to configure launch at login: \(error.localizedDescription)")
+                DiagnosticLogger.shared.error(.lifecycle, "Failed to configure launch at login: \(error.localizedDescription)")
             }
         }
     }
@@ -816,6 +919,7 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
         userDefaults.set(automaticallyCheckForUpdates, forKey: "automaticallyCheckForUpdates")
         userDefaults.set(lastUpdateCheckDate, forKey: "lastUpdateCheckDate")
         userDefaults.set(adaptiveLearningEnabled, forKey: "adaptiveLearningEnabled")
+        userDefaults.set(diagnosticDebugLoggingEnabled, forKey: "diagnosticDebugLoggingEnabled")
         
         userDefaults.set(customKeyCombo.keyCode, forKey: "customKeyComboKeyCode")
         userDefaults.set(customKeyCombo.carbonModifiers, forKey: "customKeyComboModifiers")
@@ -846,7 +950,9 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
             self.automaticallyCheckForUpdates = loaded.automaticallyCheckForUpdates
             self.lastUpdateCheckDate = loaded.lastUpdateCheckDate
             self.adaptiveLearningEnabled = loaded.adaptiveLearningEnabled
+            self.diagnosticDebugLoggingEnabled = loaded.diagnosticDebugLoggingEnabled
             AdaptiveLearningManager.shared.isEnabled = loaded.adaptiveLearningEnabled
+            DiagnosticLogger.shared.isDebugDiagnosticEnabled = loaded.diagnosticDebugLoggingEnabled
             refreshAdaptiveLearningCounts()
         } else {
             if let modeStr = userDefaults.string(forKey: "currentInputMode"),
@@ -904,7 +1010,13 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
             } else {
                 adaptiveLearningEnabled = true
             }
+            if userDefaults.object(forKey: "diagnosticDebugLoggingEnabled") != nil {
+                diagnosticDebugLoggingEnabled = userDefaults.bool(forKey: "diagnosticDebugLoggingEnabled")
+            } else {
+                diagnosticDebugLoggingEnabled = false
+            }
             AdaptiveLearningManager.shared.isEnabled = adaptiveLearningEnabled
+            DiagnosticLogger.shared.isDebugDiagnosticEnabled = diagnosticDebugLoggingEnabled
             refreshAdaptiveLearningCounts()
             
             settings = AppSettings(
@@ -922,7 +1034,8 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
                 blacklistedBundleIdentifiers: blacklistedBundleIdentifiers,
                 automaticallyCheckForUpdates: automaticallyCheckForUpdates,
                 lastUpdateCheckDate: lastUpdateCheckDate,
-                adaptiveLearningEnabled: adaptiveLearningEnabled
+                adaptiveLearningEnabled: adaptiveLearningEnabled,
+                diagnosticDebugLoggingEnabled: diagnosticDebugLoggingEnabled
             )
         }
         
@@ -972,7 +1085,9 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
         automaticallyCheckForUpdates = settings.automaticallyCheckForUpdates
         lastUpdateCheckDate = settings.lastUpdateCheckDate
         adaptiveLearningEnabled = settings.adaptiveLearningEnabled
+        diagnosticDebugLoggingEnabled = settings.diagnosticDebugLoggingEnabled
         AdaptiveLearningManager.shared.isEnabled = settings.adaptiveLearningEnabled
+        DiagnosticLogger.shared.isDebugDiagnosticEnabled = settings.diagnosticDebugLoggingEnabled
         refreshAdaptiveLearningCounts()
         syncEngineConfig()
         saveSettings()

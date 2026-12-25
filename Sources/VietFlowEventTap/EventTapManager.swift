@@ -65,6 +65,7 @@ public final class EventTapManager: @unchecked Sendable {
     private var lastTriggerSource: ShortcutEventSource? = nil
     private var lastTriggerTimestamp: CFAbsoluteTime = 0
     private let crossSourceDeduplicationWindow: CFTimeInterval = 0.040
+    private var lastSecureInputActive: Bool = false
     
     public let engine: BambooEngine
     public let stateManager: AppStateManager
@@ -185,8 +186,13 @@ public final class EventTapManager: @unchecked Sendable {
     }
     
     public func toggleModeSynchronously() {
+        let previous = stateManager.currentInputMode
         stateManager.toggleInputMode()
         engine.reset()
+        DiagnosticLogger.shared.info(
+            .eventTap,
+            "Shortcut toggled input mode \(previous.rawValue)->\(stateManager.currentInputMode.rawValue) source=\(currentEventSource.rawValue) app=\(stateManager.activeAppBundleId)"
+        )
     }
     
     // MARK: - Unconditional Local & Global NSEvent Monitors
@@ -292,14 +298,23 @@ public final class EventTapManager: @unchecked Sendable {
         updateShortcutConfiguration()
         
         guard AXIsProcessTrusted() else {
+            DiagnosticLogger.shared.warning(.eventTap, "EventTap start skipped: Accessibility not trusted")
             return false
         }
         
         if let existingPort = machPort {
-            if !CGEvent.tapIsEnabled(tap: existingPort) {
-                CGEvent.tapEnable(tap: existingPort, enable: true)
+            if CFMachPortIsValid(existingPort) {
+                if !CGEvent.tapIsEnabled(tap: existingPort) {
+                    CGEvent.tapEnable(tap: existingPort, enable: true)
+                    engine.reset()
+                    stateMachine.reset()
+                    DiagnosticLogger.shared.info(.eventTap, "EventTap re-enabled on existing valid machPort")
+                }
+                return true
+            } else {
+                DiagnosticLogger.shared.warning(.eventTap, "Existing EventTap machPort invalidated — recreating tap")
+                tearDownTapPort()
             }
-            return true
         }
         
         let mask: CGEventMask =
@@ -320,6 +335,7 @@ public final class EventTapManager: @unchecked Sendable {
             callback: eventTapCallbackBridge,
             userInfo: selfPointer
         ) else {
+            DiagnosticLogger.shared.error(.eventTap, "CGEvent.tapCreate failed despite AXIsProcessTrusted == true")
             return false
         }
         
@@ -330,7 +346,20 @@ public final class EventTapManager: @unchecked Sendable {
         CGEvent.tapEnable(tap: port, enable: true)
         
         startWatchdog()
+        DiagnosticLogger.shared.info(.eventTap, "EventTap created and enabled successfully")
         return true
+    }
+
+    private func tearDownTapPort() {
+        if let port = machPort {
+            CGEvent.tapEnable(tap: port, enable: false)
+            if let source = runLoopSource {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            }
+            CFMachPortInvalidate(port)
+        }
+        machPort = nil
+        runLoopSource = nil
     }
     
     public func stop() {
@@ -340,15 +369,10 @@ public final class EventTapManager: @unchecked Sendable {
         stopShortcutMonitors()
         hotKeyManager.unregister()
         stateMachine.reset()
+        engine.reset()
         
-        if let port = machPort {
-            CGEvent.tapEnable(tap: port, enable: false)
-            if let source = runLoopSource {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            }
-        }
-        machPort = nil
-        runLoopSource = nil
+        tearDownTapPort()
+        DiagnosticLogger.shared.info(.eventTap, "EventTap stopped")
     }
     
     private func startWatchdog() {
@@ -356,9 +380,24 @@ public final class EventTapManager: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
         timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
         timer.setEventHandler { [weak self] in
-            guard let self = self, let port = self.machPort else { return }
-            if !CGEvent.tapIsEnabled(tap: port) {
-                CGEvent.tapEnable(tap: port, enable: true)
+            guard let self = self else { return }
+            guard AXIsProcessTrusted() else { return }
+            if let port = self.machPort {
+                if !CFMachPortIsValid(port) {
+                    DiagnosticLogger.shared.warning(.eventTap, "Watchdog detected invalidated machPort — recreating EventTap")
+                    self.engine.reset()
+                    self.stateMachine.reset()
+                    self.tearDownTapPort()
+                    _ = self.start()
+                } else if !CGEvent.tapIsEnabled(tap: port) {
+                    CGEvent.tapEnable(tap: port, enable: true)
+                    self.engine.reset()
+                    self.stateMachine.reset()
+                    DiagnosticLogger.shared.warning(.eventTap, "Watchdog re-enabled disabled EventTap and reset engine buffer")
+                }
+            } else {
+                DiagnosticLogger.shared.warning(.eventTap, "Watchdog detected nil machPort while trusted — restarting EventTap")
+                _ = self.start()
             }
         }
         timer.resume()
@@ -369,8 +408,23 @@ public final class EventTapManager: @unchecked Sendable {
     public func handleEvent(proxy: CGEventTapProxy? = nil, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         // 1. Reactive Timeout & Disablement Handling
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            let reason = (type == .tapDisabledByTimeout) ? "timeout" : "userInput"
+            engine.reset()
+            stateMachine.reset()
             if let port = machPort {
-                CGEvent.tapEnable(tap: port, enable: true)
+                if CFMachPortIsValid(port) {
+                    CGEvent.tapEnable(tap: port, enable: true)
+                    DiagnosticLogger.shared.warning(.eventTap, "EventTap disabled reason=\(reason) — reset engine/stateMachine and re-enabled")
+                } else {
+                    DiagnosticLogger.shared.error(.eventTap, "EventTap disabled reason=\(reason) with invalid machPort — scheduling recreate")
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self else { return }
+                        self.tearDownTapPort()
+                        _ = self.start()
+                    }
+                }
+            } else {
+                DiagnosticLogger.shared.warning(.eventTap, "EventTap disabled reason=\(reason) with nil machPort — reset engine/stateMachine")
             }
             return nil
         }
@@ -378,47 +432,52 @@ public final class EventTapManager: @unchecked Sendable {
         // 2. Prevent Infinite Loop: Ignore our own synthetic events
         let userData = event.getIntegerValueField(.eventSourceUserData)
         if userData == EventLoopGuard.magicMarker {
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
         
         // 3. Secure Input Bypass (Passwords, TouchID, Terminal sudo)
-        if IsSecureEventInputEnabled() {
+        let isSecureInput = IsSecureEventInputEnabled()
+        if isSecureInput != lastSecureInputActive {
+            lastSecureInputActive = isSecureInput
+            DiagnosticLogger.shared.info(.eventTap, "SecureEventInput state changed active=\(isSecureInput) app=\(stateManager.activeAppBundleId)")
+        }
+        if isSecureInput {
             if type == .keyDown {
-                stateManager.checkInputSourceSynchronously()
+                stateManager.checkInputSourceForKeystroke()
             }
             stateMachine.reset()
             engine.reset()
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
         
         // 4. Mouse click boundary: caret repositioned, reset buffer & cancel active chord
         if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
             stateMachine.handleMouseDown()
             engine.reset()
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
         
         // 5. Modifier flags changed (Global V/E Toggle Shortcut Detection)
         if type == .flagsChanged {
             _ = processFlagsChanged(event.flags, source: .eventTap)
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
         
         // 6. Key Up handling
         if type == .keyUp {
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
         
         // 7. Key Down processing
         guard type == .keyDown else {
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
         
         // Cancel any active modifier chord on intervening key down
         stateMachine.handleKeyDown()
         
-        // Synchronously verify input source before key interception
-        stateManager.checkInputSourceSynchronously()
+        // Fast cached input source verification before key interception (avoids per-keystroke TIS syscall)
+        stateManager.checkInputSourceForKeystroke()
         
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let flags = event.flags
@@ -426,34 +485,30 @@ public final class EventTapManager: @unchecked Sendable {
         // Check for command shortcuts (Cmd+C, Cmd+V, Cmd+A, etc.), Ctrl combinations, or Option combinations
         if flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate) {
             engine.reset()
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
         
         // Check for navigation / editing boundaries
         switch keyCode {
         case 36, 76: // Return, Enter
             engine.reset()
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         case 48: // Tab
             engine.reset()
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         case 53: // Escape
             engine.reset()
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         case 117: // Forward Delete (Delete ⌦ / Fn + Backspace)
             engine.reset()
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         case 123, 124, 125, 126: // Arrow keys
             engine.reset()
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         case 115, 116, 119, 121: // Home, PageUp, End, PageDown
             engine.reset()
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         case 51: // Backspace (Delete)
-            if flags.contains(.maskAlternate) {
-                engine.reset()
-                return Unmanaged.passRetained(event)
-            }
             if stateManager.currentInputMode == .vietnamese && !stateManager.isBlacklistActive {
                 if let revertDelta = engine.handleBackspaceWithRevertDelta() {
                     applyDelta(revertDelta)
@@ -462,21 +517,21 @@ public final class EventTapManager: @unchecked Sendable {
                     _ = engine.handleBackspace()
                 }
             }
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         default:
             break
         }
         
         // If mode is English or active app is blacklisted, pass key through immediately
         guard stateManager.currentInputMode == .vietnamese, !stateManager.isBlacklistActive else {
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
         
         // Extract Unicode character from event
         var length = 0
         event.keyboardGetUnicodeString(maxStringLength: 0, actualStringLength: &length, unicodeString: nil)
         guard length > 0 else {
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
         
         var buffer = [UniChar](repeating: 0, count: length)
@@ -485,24 +540,55 @@ public final class EventTapManager: @unchecked Sendable {
         
         guard let typedChar = typedString.first, typedString.count == 1 else {
             engine.reset()
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
         
         // Process through BambooEngine
+        let shouldTrace = DiagnosticLogger.shared.isDebugDiagnosticEnabled
+        let startTime = shouldTrace ? CFAbsoluteTimeGetCurrent() : 0
         if let delta = engine.processKey(typedChar) {
             if delta.backspaces == 0 && delta.insertText == String(typedChar) {
-                return Unmanaged.passRetained(event)
+                if shouldTrace {
+                    let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+                    let telemetry = engine.diagnosticTelemetry
+                    DiagnosticLogger.shared.logEngineTrace(
+                        bundleId: stateManager.activeAppBundleId,
+                        bufferLength: telemetry.bufferLength,
+                        isBypassed: telemetry.isBypassed,
+                        didUndoTone: telemetry.didUndoTone,
+                        didUndoDiacritic: telemetry.didUndoDiacritic,
+                        deltaBackspaces: 0,
+                        deltaInsertLength: 1,
+                        elapsedMs: elapsedMs
+                    )
+                }
+                return Unmanaged.passUnretained(event)
             }
             applyDelta(delta)
+            if shouldTrace {
+                let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+                let telemetry = engine.diagnosticTelemetry
+                DiagnosticLogger.shared.logEngineTrace(
+                    bundleId: stateManager.activeAppBundleId,
+                    bufferLength: telemetry.bufferLength,
+                    isBypassed: telemetry.isBypassed,
+                    didUndoTone: telemetry.didUndoTone,
+                    didUndoDiacritic: telemetry.didUndoDiacritic,
+                    deltaBackspaces: delta.backspaces,
+                    deltaInsertLength: delta.insertText.count,
+                    elapsedMs: elapsedMs
+                )
+            }
             return nil // Swallow the triggering key!
         }
         
         // No transformation: let the original key down event pass through to client app
-        return Unmanaged.passRetained(event)
+        return Unmanaged.passUnretained(event)
     }
     
     // MARK: - Key Injection
     private func applyDelta(_ delta: TextDelta) {
+        let injectStart = CFAbsoluteTimeGetCurrent()
         // 1. Post Virtual Backspaces
         for _ in 0..<delta.backspaces {
             postVirtualKey(keyCode: 51, unicodeChar: nil)
@@ -513,11 +599,20 @@ public final class EventTapManager: @unchecked Sendable {
         for char in precomposedText.utf16 {
             postVirtualKey(keyCode: 0, unicodeChar: char)
         }
+
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - injectStart) * 1000.0
+        if elapsedMs > 10.0 {
+            DiagnosticLogger.shared.warning(
+                .eventTap,
+                String(format: "Injection latency spike dtMs=%.2f bs=%d insLen=%d app=%@", elapsedMs, delta.backspaces, precomposedText.count, stateManager.activeAppBundleId)
+            )
+        }
     }
     
     private func postVirtualKey(keyCode: CGKeyCode, unicodeChar: UniChar?) {
         guard let down = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true),
               let up = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) else {
+            DiagnosticLogger.shared.error(.eventTap, "CGEvent allocation failed during key injection keyCode=\(keyCode)")
             return
         }
         
@@ -532,6 +627,8 @@ public final class EventTapManager: @unchecked Sendable {
         down.flags = []
         up.flags = []
         
+        // Post to .cghidEventTap so synthetic backspaces and Unicode keystrokes
+        // are reliably delivered on macOS (tapPostEvent on .cghidEventTap drops injected events).
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
     }
@@ -545,7 +642,7 @@ private func eventTapCallbackBridge(
     refcon: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
     guard let refcon = refcon else {
-        return Unmanaged.passRetained(event)
+        return Unmanaged.passUnretained(event)
     }
     let manager = Unmanaged<EventTapManager>.fromOpaque(refcon).takeUnretainedValue()
     return manager.handleEvent(proxy: proxy, type: type, event: event)

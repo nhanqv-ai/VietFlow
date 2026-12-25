@@ -22,6 +22,7 @@ import VietFlowEngine
 import VietFlowState
 import VietFlowEngineTests
 import VietFlowEventTap
+import VietFlowApp
 
 public final class AdaptiveLearningTests: TestCase {
 
@@ -235,15 +236,22 @@ public final class AdaptiveLearningTests: TestCase {
         XCTAssertNil(learner.replacementForPersonalTypo(word: "teh"))
         XCTAssertEqual(learner.activeRulesCount, 0)
 
-        // Occurrence 3: logged, count=3, rule becomes ACTIVE!
+        // Occurrence 3: logged, count=3 — personalTypo enters Pending Approval (NOT auto-active yet)
         let entry3 = learner.recordCorrection(
             rawKeysBeforeBackspace: "teh",
             displayedBeforeBackspace: "teh",
             finalCommittedText: "the"
         )
         XCTAssertEqual(entry3?.count, 3)
+        XCTAssertNil(learner.replacementForPersonalTypo(word: "teh"), "personalTypo must stay pending until approved")
+        XCTAssertEqual(learner.activeRulesCount, 0)
+        XCTAssertEqual(learner.pendingRulesCount, 1)
+
+        // Once approved, rule becomes ACTIVE!
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:teh"))
         XCTAssertEqual(learner.replacementForPersonalTypo(word: "teh"), "the")
         XCTAssertEqual(learner.activeRulesCount, 1)
+        XCTAssertEqual(learner.pendingRulesCount, 0)
     }
 
     // MARK: - Test 6: imeFriction Real-Time Zero-Flicker Adaptation
@@ -301,7 +309,7 @@ public final class AdaptiveLearningTests: TestCase {
 
     // MARK: - Test 8: personalTypo Word Boundary Replacement & Prefix Preservation
     func test_08_personal_typo_word_boundary_and_prefix_preservation() {
-        // Train "teh" -> "the" 3 times
+        // Train "teh" -> "the" 3 times and approve in Settings
         for _ in 1...3 {
             learner.recordCorrection(
                 rawKeysBeforeBackspace: "teh",
@@ -309,6 +317,7 @@ public final class AdaptiveLearningTests: TestCase {
                 finalCommittedText: "the"
             )
         }
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:teh"))
         XCTAssertEqual(learner.replacementForPersonalTypo(word: "teh"), "the")
 
         // 1. Longer prefix word "tehran" must NOT be prematurely replaced mid-word!
@@ -335,7 +344,7 @@ public final class AdaptiveLearningTests: TestCase {
 
     // MARK: - Test 9: Self-Healing Feedback Loop Demotion
     func test_09_self_healing_demotion_on_backspace() {
-        // Train "teh" -> "the" to count = 3
+        // Train "teh" -> "the" to count = 3 and approve
         for _ in 1...3 {
             learner.recordCorrection(
                 rawKeysBeforeBackspace: "teh",
@@ -343,6 +352,7 @@ public final class AdaptiveLearningTests: TestCase {
                 finalCommittedText: "the"
             )
         }
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:teh"))
         XCTAssertEqual(learner.activeRulesCount, 1)
         XCTAssertEqual(learner.replacementForPersonalTypo(word: "teh"), "the")
 
@@ -434,6 +444,8 @@ public final class AdaptiveLearningTests: TestCase {
             learner.recordCorrection(rawKeysBeforeBackspace: "tar", displayedBeforeBackspace: "tả", finalCommittedText: "tar")
             learner.recordCorrection(rawKeysBeforeBackspace: "wierd", displayedBeforeBackspace: "wierd", finalCommittedText: "weird")
         }
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:teh"))
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:wierd"))
         learner.flushSync()
         XCTAssertEqual(learner.activeRulesCount, 3)
 
@@ -476,7 +488,7 @@ public final class AdaptiveLearningTests: TestCase {
 
     // MARK: - Test 13: Exact Screen Buffer Reversion on Backspace Delta
     func test_13_revert_delta_exact_screen_restoration() {
-        // Train "teh" -> "the" to count = 3
+        // Train "teh" -> "the" to count = 3 and approve
         for _ in 1...3 {
             learner.recordCorrection(
                 rawKeysBeforeBackspace: "teh",
@@ -484,6 +496,7 @@ public final class AdaptiveLearningTests: TestCase {
                 finalCommittedText: "the"
             )
         }
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:teh"))
         XCTAssertEqual(learner.activeRulesCount, 1)
 
         // 1. Test space delimiter: "teh " -> "the "
@@ -557,6 +570,7 @@ public final class AdaptiveLearningTests: TestCase {
                 finalCommittedText: "the"
             )
         }
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:teh"))
 
         // User types "teh " -> "the "
         engine.reset()
@@ -617,6 +631,7 @@ public final class AdaptiveLearningTests: TestCase {
         for _ in 1...3 {
             learner.recordCorrection(rawKeysBeforeBackspace: "teh", displayedBeforeBackspace: "teh", finalCommittedText: "the")
         }
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:teh"))
         XCTAssertEqual(learner.activeRulesCount, 1)
 
         engine.reset()
@@ -676,6 +691,7 @@ public final class AdaptiveLearningTests: TestCase {
         for _ in 1...3 {
             learner.recordCorrection(rawKeysBeforeBackspace: "Teh", displayedBeforeBackspace: "Teh", finalCommittedText: "The")
         }
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:teh"))
         XCTAssertEqual(learner.activeRulesCount, 1)
 
         // 1. Mid-sentence lowercase "teh " should produce lowercase "the "
@@ -692,6 +708,7 @@ public final class AdaptiveLearningTests: TestCase {
         for _ in 1...3 {
             learner.recordCorrection(rawKeysBeforeBackspace: "vietnam", displayedBeforeBackspace: "vietnam", finalCommittedText: "Việt Nam")
         }
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:vietnam"))
         engine.reset()
         let (outputProper, _) = typeString("vietnam ", into: engine)
         XCTAssertEqual(outputProper, "Việt Nam ", "Intentional proper noun capitalization must be preserved even if typed lowercase")
@@ -750,6 +767,7 @@ public final class AdaptiveLearningTests: TestCase {
         for _ in 1...3 {
             learner.recordCorrection(rawKeysBeforeBackspace: "im", displayedBeforeBackspace: "im", finalCommittedText: "in")
         }
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:im"))
         XCTAssertEqual(learner.replacementForPersonalTypo(word: "im"), "in")
 
         engine.reset()
@@ -799,6 +817,7 @@ public final class AdaptiveLearningTests: TestCase {
         for _ in 1...3 {
             learner.recordCorrection(rawKeysBeforeBackspace: "ADN", displayedBeforeBackspace: "ADN", finalCommittedText: "AND")
         }
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:adn"))
         XCTAssertEqual(learner.replacementForPersonalTypo(word: "adn"), "and", "ALL-CAPS trained typo must be normalized to lowercase 'and'")
 
         // When user types in lowercase, it must output lowercase
@@ -820,6 +839,7 @@ public final class AdaptiveLearningTests: TestCase {
         for _ in 1...3 {
             learner.recordCorrection(rawKeysBeforeBackspace: "taht", displayedBeforeBackspace: "taht", finalCommittedText: "That")
         }
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:taht"))
         XCTAssertEqual(learner.replacementForPersonalTypo(word: "taht"), "that", "TitleCase trained typo must be normalized to lowercase 'that'")
 
         engine.reset()
@@ -838,6 +858,7 @@ public final class AdaptiveLearningTests: TestCase {
         for _ in 1...3 {
             learner.recordCorrection(rawKeysBeforeBackspace: "iphone", displayedBeforeBackspace: "iphone", finalCommittedText: "iPhone")
         }
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:iphone"))
         XCTAssertEqual(learner.replacementForPersonalTypo(word: "iphone"), "iPhone", "Proper noun with internal mixed case must be preserved")
 
         engine.reset()
@@ -898,22 +919,24 @@ public final class AdaptiveLearningTests: TestCase {
 
     // MARK: - Test 27: Backspacing Across Space History Learns Personal Typo
     func test_27_backspace_across_space_history_personal_typo() {
-        // User types "việ ", backspaces across space to reopen "việ", types "t ", committing "việt " 3 times
+        // User types "skilsl ", backspaces across space to reopen "skilsl", fixes to "skills " 3 times
         for _ in 1...3 {
             engine.reset()
-            _ = typeString("vieej ", into: engine) // commits "việ "
-            _ = engine.handleBackspace() // backspaces across space to reopen "việ"
-            _ = typeString("t ", into: engine) // appends 't' to form "việt" and commits with Space
+            _ = typeString("skilsl ", into: engine)
+            _ = engine.handleBackspace() // reopens "skilsl" across space
+            _ = engine.handleBackspace() // deletes 'l'
+            _ = engine.handleBackspace() // deletes 's'
+            _ = typeString("ls ", into: engine) // commits "skills "
         }
 
-        // Verify personal typo is learned: "việ" -> "việt"
-        XCTAssertEqual(learner.replacementForPersonalTypo(word: "việ"), "việt", "Personal typo 'việ' -> 'việt' must be learned after 3 occurrences")
+        // personalTypo enters pending approval at count == 3
+        XCTAssertEqual(learner.pendingRulesCount, 1)
+        XCTAssertTrue(learner.approveRule(id: "rule:personalTypo:skilsl"))
+        XCTAssertEqual(learner.replacementForPersonalTypo(word: "skilsl"), "skills", "Personal typo 'skilsl' -> 'skills' must be active after approval")
 
-        // Now user types "vieej " into reset engine:
-        // On Space delimiter, "việ" should auto-correct to "việt "
         engine.reset()
-        let (outCorrected, _) = typeString("vieej ", into: engine)
-        XCTAssertEqual(outCorrected, "việt ", "Typing 'vieej ' must auto-correct to 'việt ' on word boundary")
+        let (outCorrected, _) = typeString("skilsl ", into: engine)
+        XCTAssertEqual(outCorrected, "skills ", "Typing 'skilsl ' must auto-correct to 'skills ' on word boundary")
     }
 
     // MARK: - Test 28: Telex Evaluation Distinguishes imeFriction vs personalTypo
@@ -1097,6 +1120,329 @@ public final class AdaptiveLearningTests: TestCase {
         XCTAssertEqual(reloaded.allEntries.first?.id, "personalTypo:ddnag->đang")
     }
 
+    // MARK: - Test 31: Two-Tier Approval & Legacy Active Rule Migration
+    func test_31_two_tier_approval_and_legacy_migration() {
+        // 1. Legacy JSON without "isApproved" field: previously active rules (skilsl, versoin) must remain approved & active
+        let legacyJSON = """
+        {
+          "version": 1,
+          "entries": [
+            {
+              "id": "personalTypo:skilsl->skills",
+              "rawKeysBeforeBackspace": "skilsl",
+              "displayedBeforeBackspace": "skilsl",
+              "finalCommittedText": "skills",
+              "category": "personalTypo",
+              "count": 4,
+              "timestamps": ["2026-11-16T00:00:00Z"],
+              "firstSeen": "2026-10-31T00:00:00Z",
+              "lastSeen": "2026-11-16T00:00:00Z",
+              "isEnabled": true
+            },
+            {
+              "id": "personalTypo:ddnag->đang",
+              "rawKeysBeforeBackspace": "ddnag",
+              "displayedBeforeBackspace": "ddnag",
+              "finalCommittedText": "đang",
+              "category": "personalTypo",
+              "count": 2,
+              "timestamps": ["2026-11-14T00:00:00Z"],
+              "firstSeen": "2026-10-18T00:00:00Z",
+              "lastSeen": "2026-11-14T00:00:00Z",
+              "isEnabled": true
+            }
+          ],
+          "learnedRules": [
+            {
+              "id": "rule:personalTypo:skilsl",
+              "trigger": "skilsl",
+              "replacement": "skills",
+              "category": "personalTypo",
+              "count": 4,
+              "isBypassTransform": false,
+              "isPreserveVietnamese": false,
+              "isEnabled": true
+            },
+            {
+              "id": "rule:personalTypo:ddnag",
+              "trigger": "ddnag",
+              "replacement": "đang",
+              "category": "personalTypo",
+              "count": 2,
+              "isBypassTransform": false,
+              "isPreserveVietnamese": false,
+              "isEnabled": false
+            }
+          ]
+        }
+        """
+        try? legacyJSON.data(using: .utf8)?.write(to: tempFileURL, options: .atomic)
+
+        let migrated = AdaptiveLearningManager(fileURL: tempFileURL, isSecureEventInputActive: { false })
+        XCTAssertEqual(migrated.activeRulesCount, 1, "Legacy active personalTypo 'skilsl' must stay approved and active")
+        XCTAssertEqual(migrated.replacementForPersonalTypo(word: "skilsl"), "skills")
+        XCTAssertEqual(migrated.pendingRulesCount, 0)
+
+        // 2. When 'ddnag' reaches count=3, it enters pending approval (NOT auto-active)
+        migrated.recordCorrection(rawKeysBeforeBackspace: "ddnag", displayedBeforeBackspace: "ddnag", finalCommittedText: "đang")
+        XCTAssertEqual(migrated.pendingRulesCount, 1)
+        XCTAssertNil(migrated.replacementForPersonalTypo(word: "ddnag"))
+
+        // 3. Rejecting 'ddnag' keeps it suppressed even on occurrence 4
+        XCTAssertTrue(migrated.rejectRule(id: "rule:personalTypo:ddnag"))
+        XCTAssertEqual(migrated.pendingRulesCount, 0)
+        migrated.recordCorrection(rawKeysBeforeBackspace: "ddnag", displayedBeforeBackspace: "ddnag", finalCommittedText: "đang")
+        XCTAssertEqual(migrated.pendingRulesCount, 0, "Rejected rule must not reappear in pending queue")
+        XCTAssertNil(migrated.replacementForPersonalTypo(word: "ddnag"))
+    }
+
+    // MARK: - Test 32: Broader English Dictionary, Bound Syllable, Technical & Short Acronym Filtering
+    func test_32_english_dictionary_bound_syllable_and_technical_token_filtering() {
+        let blockedCases: [(raw: String, disp: String, committed: String)] = [
+            // Valid English words previously missing from EnglishKeywords
+            ("all", "all", "call"),
+            ("cash", "cash", "cách"),
+            ("plan", "plan", "quan"),
+            // Incomplete bound Vietnamese syllables (no longer exempted)
+            ("tiee", "tiê", "tiếp"),
+            ("lieje", "liệ", "liệt"),
+            ("vieej", "việ", "việt"),
+            // Technical / numeric tokens
+            ("5GHZ", "5GHZ", "5GHz"),
+            ("2.4GHZ", "2.4GHZ", "2.4GHz"),
+            ("leg0", "leg0", "lego"),
+            ("online_classrom", "online_classrom", "online_classroom"),
+            // Short consonant-only acronyms & capitalized proper-noun shorthands (<= 3 chars)
+            ("Phn", "Phn", "Phan"),
+            ("gvn", "gvn", "gvcn"),
+            ("mpc", "mpc", "mcp"),
+            // Broken diacritic-undo artifact with invalid Vietnamese trailing Telex consonant
+            ("ddeef", "đeef", "đều"),
+        ]
+
+        for bc in blockedCases {
+            let res = AdaptiveLearningManager.classifyCorrection(
+                rawKeysBeforeBackspace: bc.raw,
+                displayedBeforeBackspace: bc.disp,
+                finalCommittedText: bc.committed,
+                wasBypassedBeforeBackspace: false
+            )
+            XCTAssertNil(res, "Expected \(bc.disp) -> \(bc.committed) to be blocked, got \(String(describing: res))")
+        }
+
+        // Custom spellchecker predicate blocks arbitrary valid English word (e.g. "flint" -> "fling")
+        let blockedBySpellChecker = AdaptiveLearningManager.classifyCorrection(
+            rawKeysBeforeBackspace: "flint",
+            displayedBeforeBackspace: "flint",
+            finalCommittedText: "fling",
+            isValidEnglishWord: { $0 == "flint" }
+        )
+        XCTAssertNil(blockedBySpellChecker, "Custom English dictionary predicate must block valid English words")
+
+        // Genuine typos must still be accepted
+        let validTypos: [(raw: String, disp: String, committed: String)] = [
+            ("skilsl", "skilsl", "skills"),
+            ("versoin", "versoin", "version"),
+            ("ddnag", "ddnag", "đang"),
+            ("leehcj", "leehcj", "lệch"),
+            ("nguiowf", "nguiowf", "người"),
+            ("lgo", "lgo", "log"),
+            ("auto-pate", "auto-pate", "auto-paste"),
+        ]
+        for vt in validTypos {
+            let res = AdaptiveLearningManager.classifyCorrection(
+                rawKeysBeforeBackspace: vt.raw,
+                displayedBeforeBackspace: vt.disp,
+                finalCommittedText: vt.committed,
+                isValidEnglishWord: { _ in false }
+            )
+            XCTAssertNotNil(res, "Expected genuine typo \(vt.disp) -> \(vt.committed) to be accepted")
+            XCTAssertEqual(res?.category, .personalTypo)
+        }
+    }
+
+    // MARK: - Test 33: Automatic 30-Day TTL Pruning for Single-Occurrence Entries
+    func test_33_single_occurrence_ttl_30_day_pruning() {
+        let referenceNow = Date(timeIntervalSince1970: 1_800_000_000)
+        let staleDate = referenceNow.addingTimeInterval(-35 * 24 * 60 * 60) // 35 days old
+        let freshDate = referenceNow.addingTimeInterval(-5 * 24 * 60 * 60)  // 5 days old
+
+        let logFile = TypingErrorLogFile(
+            version: 1,
+            entries: [
+                TypingErrorEntry(
+                    id: "personalTypo:rpoe->repo",
+                    rawKeysBeforeBackspace: "rpoe",
+                    displayedBeforeBackspace: "rpoe",
+                    finalCommittedText: "repo",
+                    category: .personalTypo,
+                    count: 1,
+                    timestamps: [staleDate],
+                    firstSeen: staleDate,
+                    lastSeen: staleDate
+                ),
+                TypingErrorEntry(
+                    id: "personalTypo:flie->file",
+                    rawKeysBeforeBackspace: "flie",
+                    displayedBeforeBackspace: "flie",
+                    finalCommittedText: "file",
+                    category: .personalTypo,
+                    count: 1,
+                    timestamps: [freshDate],
+                    firstSeen: freshDate,
+                    lastSeen: freshDate
+                ),
+                TypingErrorEntry(
+                    id: "personalTypo:ddnag->đang",
+                    rawKeysBeforeBackspace: "ddnag",
+                    displayedBeforeBackspace: "ddnag",
+                    finalCommittedText: "đang",
+                    category: .personalTypo,
+                    count: 2,
+                    timestamps: [staleDate, staleDate],
+                    firstSeen: staleDate,
+                    lastSeen: staleDate
+                ),
+            ],
+            learnedRules: []
+        )
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try! encoder.encode(logFile)
+        try! data.write(to: tempFileURL, options: .atomic)
+
+        let pruned = AdaptiveLearningManager(
+            fileURL: tempFileURL,
+            isSecureEventInputActive: { false },
+            isValidEnglishWord: { _ in false },
+            nowProvider: { referenceNow }
+        )
+        let ids = Set(pruned.allEntries.map(\.id))
+        XCTAssertFalse(ids.contains("personalTypo:rpoe->repo"), "Stale count=1 entry (>30d) must be pruned")
+        XCTAssertTrue(ids.contains("personalTypo:flie->file"), "Recent count=1 entry (<=30d) must be kept")
+        XCTAssertTrue(ids.contains("personalTypo:ddnag->đang"), "Recurring count>=2 entry must be kept regardless of age")
+    }
+
+    // MARK: - Test 34: BambooEngine ddayff Backspace Recovery & ddeef Raw Key Hygiene
+    func test_34_bamboo_engine_ddayff_and_ddeef_fixes() {
+        let eng = BambooEngine(
+            config: EngineConfig(inputMethod: .telex, tonePlacement: .modern, autoCorrectEnglish: true, escapeByDoubleKey: true),
+            adaptiveLearner: learner
+        )
+
+        // 1. ddayff + single Backspace recovers 'đày' (and typing 'a' yields 'đầy')
+        _ = typeString("ddayff", into: eng)
+        XCTAssertNotNil(eng.handleBackspaceWithRevertDelta())
+        XCTAssertEqual(eng.currentSyllable, "đày")
+        _ = eng.processKey("a")
+        XCTAssertEqual(eng.currentSyllable, "đầy")
+
+        // 2. English double-key tone escapes remain intact
+        eng.reset()
+        XCTAssertEqual(typeString("tesst", into: eng).output, "test")
+        eng.reset()
+        XCTAssertEqual(typeString("detesst", into: eng).output, "detest")
+        eng.reset()
+        XCTAssertEqual(typeString("wiffe", into: eng).output, "wife")
+        eng.reset()
+        XCTAssertEqual(typeString("tomorrow", into: eng).output, "tomorrow")
+
+        // 3. ddeeef -> backspace -> retype must never leak composed 'đ' into rawKeysBeforeBackspace
+        eng.reset()
+        _ = typeString("ddeeef", into: eng)
+        for _ in 0..<4 {
+            _ = eng.handleBackspace()
+        }
+        _ = typeString("ddeefu ", into: eng)
+        for entry in learner.allEntries {
+            XCTAssertFalse(entry.rawKeysBeforeBackspace.contains("đ"), "rawKeysBeforeBackspace must never contain composed Unicode 'đ'")
+        }
+    }
+
+    // MARK: - Test 35: DiagnosticLogger Rotation, Debug Gate & Privacy
+    func test_35_diagnostic_logger_rotation_debug_gate_and_privacy() {
+        let logDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("vietflow_diag_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logDir) }
+
+        let logger = DiagnosticLogger(logDirectoryURL: logDir, maxFileSizeBytes: 1024, enableFileLogging: true)
+        XCTAssertFalse(logger.isDebugDiagnosticEnabled)
+
+        // Debug trace suppressed when disabled
+        logger.debug(.engine, "should_not_appear_when_disabled")
+        logger.info(.lifecycle, "startup_ok")
+        logger.flushSync()
+
+        let initialContent = (try? String(contentsOf: logger.primaryLogFileURL, encoding: .utf8)) ?? ""
+        XCTAssertTrue(initialContent.contains("startup_ok"))
+        XCTAssertFalse(initialContent.contains("should_not_appear_when_disabled"))
+
+        // Enable debug and emit anonymized trace
+        logger.isDebugDiagnosticEnabled = true
+        logger.logEngineTrace(
+            bundleId: "com.apple.TextEdit",
+            bufferLength: 4,
+            isBypassed: false,
+            didUndoTone: false,
+            didUndoDiacritic: false,
+            deltaBackspaces: 1,
+            deltaInsertLength: 2,
+            elapsedMs: 0.42
+        )
+        // Trigger rotation (> 1024 bytes)
+        for i in 0..<30 {
+            logger.info(.eventTap, "rotation_probe_entry_number_\(i)_padding_payload_for_size_limit")
+        }
+        logger.flushSync()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: logger.primaryLogFileURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: logger.rotatedLogFileURL.path), "Log must rotate to vietflow.log.1 once exceeding maxFileSizeBytes")
+    }
+
+    // MARK: - Test 36: EventTap Timeout Buffer Reset & Conditional TCC Marker Persistence
+    func test_36_event_tap_timeout_resets_buffer_and_tcc_marker() {
+        let tapManager = EventTapManager(engine: engine, stateManager: .shared)
+        _ = engine.processKey("t")
+        _ = engine.processKey("i")
+        _ = engine.processKey("e")
+        XCTAssertEqual(engine.currentSyllable, "tie")
+
+        // Simulate macOS WindowServer disabling the EventTap due to timeout
+        let dummyEvent = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
+        let result = tapManager.handleEvent(type: .tapDisabledByTimeout, event: dummyEvent)
+        XCTAssertNil(result)
+        XCTAssertEqual(engine.currentSyllable, "", "EventTap timeout must reset engine buffer to prevent desync")
+
+        // Verify AccessibilityService only persists TCC marker when resetter succeeds
+        let defaultsKey = "VietFlowLastTCCResetBuild"
+        let prevMarker = UserDefaults.standard.string(forKey: defaultsKey)
+        defer {
+            if let prev = prevMarker {
+                UserDefaults.standard.set(prev, forKey: defaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: defaultsKey)
+            }
+        }
+        let testSig = "test-sig-\(UUID().uuidString)"
+        let failingService = AccessibilityService(
+            accessibilityChecker: { false },
+            accessibilityPrompter: { false },
+            accessibilityResetter: { false },
+            settingsOpener: {}
+        )
+        XCTAssertFalse(failingService.handleStartupTCCResetIfNeeded(signatureOverride: testSig))
+        XCTAssertNotEqual(UserDefaults.standard.string(forKey: defaultsKey), testSig, "Failed TCC reset must NOT mark signature as reset")
+
+        let succeedingService = AccessibilityService(
+            accessibilityChecker: { false },
+            accessibilityPrompter: { false },
+            accessibilityResetter: { true },
+            settingsOpener: {}
+        )
+        XCTAssertTrue(succeedingService.handleStartupTCCResetIfNeeded(signatureOverride: testSig))
+        XCTAssertEqual(UserDefaults.standard.string(forKey: defaultsKey), testSig, "Successful TCC reset must persist signature marker")
+    }
+
     // MARK: - Registration of All Tests
     public override var allTests: [(name: String, test: TestMethod)] {
         return [
@@ -1130,6 +1476,12 @@ public final class AdaptiveLearningTests: TestCase {
             ("test_28_telex_evaluation_distinguishes_ime_friction_vs_personal_typo", test_28_telex_evaluation_distinguishes_ime_friction_vs_personal_typo),
             ("test_29_personal_typo_noise_filtering_and_log_sanitization", test_29_personal_typo_noise_filtering_and_log_sanitization),
             ("test_30_natively_resolved_fast_telex_triggers_pruned_on_load", test_30_natively_resolved_fast_telex_triggers_pruned_on_load),
+            ("test_31_two_tier_approval_and_legacy_migration", test_31_two_tier_approval_and_legacy_migration),
+            ("test_32_english_dictionary_bound_syllable_and_technical_token_filtering", test_32_english_dictionary_bound_syllable_and_technical_token_filtering),
+            ("test_33_single_occurrence_ttl_30_day_pruning", test_33_single_occurrence_ttl_30_day_pruning),
+            ("test_34_bamboo_engine_ddayff_and_ddeef_fixes", test_34_bamboo_engine_ddayff_and_ddeef_fixes),
+            ("test_35_diagnostic_logger_rotation_debug_gate_and_privacy", test_35_diagnostic_logger_rotation_debug_gate_and_privacy),
+            ("test_36_event_tap_timeout_resets_buffer_and_tcc_marker", test_36_event_tap_timeout_resets_buffer_and_tcc_marker),
         ]
     }
 }

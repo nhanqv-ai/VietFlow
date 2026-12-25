@@ -65,6 +65,8 @@ public struct LearnedRule: Codable, Identifiable, Sendable {
     public var isBypassTransform: Bool
     public var isPreserveVietnamese: Bool
     public var isEnabled: Bool
+    public var isApproved: Bool
+    public var isRejected: Bool
     public var lastApplied: Date?
 
     public init(
@@ -76,6 +78,8 @@ public struct LearnedRule: Codable, Identifiable, Sendable {
         isBypassTransform: Bool = false,
         isPreserveVietnamese: Bool = false,
         isEnabled: Bool = true,
+        isApproved: Bool? = nil,
+        isRejected: Bool = false,
         lastApplied: Date? = nil
     ) {
         self.id = id
@@ -86,7 +90,44 @@ public struct LearnedRule: Codable, Identifiable, Sendable {
         self.isBypassTransform = isBypassTransform
         self.isPreserveVietnamese = isPreserveVietnamese
         self.isEnabled = isEnabled
+        self.isApproved = isApproved ?? (category == .imeFriction || (isEnabled && count >= 3))
+        self.isRejected = isRejected
         self.lastApplied = lastApplied
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case trigger
+        case replacement
+        case category
+        case count
+        case isBypassTransform
+        case isPreserveVietnamese
+        case isEnabled
+        case isApproved
+        case isRejected
+        case lastApplied
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.trigger = try container.decode(String.self, forKey: .trigger)
+        self.replacement = try container.decode(String.self, forKey: .replacement)
+        self.category = try container.decode(CorrectionCategory.self, forKey: .category)
+        self.count = try container.decode(Int.self, forKey: .count)
+        self.isBypassTransform = try container.decodeIfPresent(Bool.self, forKey: .isBypassTransform) ?? false
+        self.isPreserveVietnamese = try container.decodeIfPresent(Bool.self, forKey: .isPreserveVietnamese) ?? false
+        self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        // Backward-compatible migration: preserve legacy active personalTypo rules (e.g. skilsl, versoin)
+        // as approved; auto-approve imeFriction; require approval for new personalTypo rules.
+        if let decodedApproved = try container.decodeIfPresent(Bool.self, forKey: .isApproved) {
+            self.isApproved = decodedApproved
+        } else {
+            self.isApproved = (self.category == .imeFriction) || (self.isEnabled && self.count >= 3)
+        }
+        self.isRejected = try container.decodeIfPresent(Bool.self, forKey: .isRejected) ?? false
+        self.lastApplied = try container.decodeIfPresent(Date.self, forKey: .lastApplied)
     }
 }
 
@@ -105,10 +146,23 @@ public struct TypingErrorLogFile: Codable, Sendable {
 public final class AdaptiveLearningManager: @unchecked Sendable {
     public static let shared = AdaptiveLearningManager()
 
+    /// Single-occurrence (count == 1) entries older than 30 days are automatically pruned on load/sanitize.
+    public static let singleOccurrenceTTL: TimeInterval = 30 * 24 * 60 * 60
+
+    private static let validatorLock = OSAllocatedUnfairLock<(@Sendable (String) -> Bool)?>(initialState: nil)
+
+    /// Optional system-wide English dictionary validator (wired to macOS NSSpellChecker by VietFlowState).
+    public static var systemEnglishWordValidator: (@Sendable (String) -> Bool)? {
+        get { validatorLock.withLock { $0 } }
+        set { validatorLock.withLock { $0 = newValue } }
+    }
+
     private let lock: OSAllocatedUnfairLock<Void>
     public var fileURL: URL
     public var isEnabled: Bool = true
     public var isSecureEventInputActive: @Sendable () -> Bool
+    public var isValidEnglishWord: (@Sendable (String) -> Bool)?
+    public var nowProvider: @Sendable () -> Date
 
     // In-memory data store
     private var entries: [String: TypingErrorEntry] = [:]
@@ -140,22 +194,55 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
             #else
             return false
             #endif
-        }
+        },
+        isValidEnglishWord: (@Sendable (String) -> Bool)? = nil,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.lock = OSAllocatedUnfairLock()
         self.fileURL = fileURL ?? Self.defaultLogFileURL
         self.isSecureEventInputActive = isSecureEventInputActive
+        self.isValidEnglishWord = isValidEnglishWord
+        self.nowProvider = nowProvider
         loadFromFile()
     }
 
-    // MARK: - Live Counts
+    // MARK: - Live Counts & Rule Views
     public var loggedPatternsCount: Int {
         lock.withLock { entries.count }
     }
 
     public var activeRulesCount: Int {
         lock.withLock {
-            rules.values.filter { $0.isEnabled && $0.count >= 3 }.count
+            rules.values.filter { $0.isEnabled && $0.isApproved && !$0.isRejected && $0.count >= 3 }.count
+        }
+    }
+
+    public var pendingRulesCount: Int {
+        lock.withLock {
+            rules.values.filter { $0.category == .personalTypo && !$0.isApproved && !$0.isRejected && $0.count >= 3 }.count
+        }
+    }
+
+    public var pendingRules: [LearnedRule] {
+        lock.withLock {
+            rules.values
+                .filter { $0.category == .personalTypo && !$0.isApproved && !$0.isRejected && $0.count >= 3 }
+                .sorted { lhs, rhs in
+                    if lhs.count != rhs.count { return lhs.count > rhs.count }
+                    return lhs.trigger < rhs.trigger
+                }
+        }
+    }
+
+    public var activeRules: [LearnedRule] {
+        lock.withLock {
+            rules.values
+                .filter { $0.isApproved && !$0.isRejected && $0.count >= 3 }
+                .sorted { lhs, rhs in
+                    if lhs.isEnabled != rhs.isEnabled { return lhs.isEnabled && !rhs.isEnabled }
+                    if lhs.count != rhs.count { return lhs.count > rhs.count }
+                    return lhs.trigger < rhs.trigger
+                }
         }
     }
 
@@ -196,11 +283,62 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
     }
 
     // MARK: - Classification Logic
+    private static let commonEnglishGuardWords: Set<String> = [
+        "all", "also", "back", "blow", "both", "call", "card", "care", "cash", "cast",
+        "chat", "chip", "clip", "come", "data", "date", "done", "drag", "draw", "drop",
+        "each", "edit", "exit", "fast", "file", "flag", "flat", "flip", "flow", "from",
+        "give", "glad", "glow", "good", "grab", "grip", "grow", "hand", "have", "help",
+        "high", "hold", "home", "idea", "into", "item", "join", "just", "keep", "kind",
+        "know", "last", "left", "lego", "life", "like", "line", "link", "list", "live",
+        "load", "lock", "long", "look", "loop", "mail", "main", "make", "menu", "mode",
+        "move", "much", "must", "name", "need", "next", "note", "only", "open", "over",
+        "page", "part", "past", "path", "plan", "play", "plot", "pull", "push", "quit",
+        "rate", "read", "real", "role", "rule", "same", "save", "scan", "send", "ship",
+        "shop", "shot", "show", "shut", "side", "sign", "size", "skip", "slip", "slot",
+        "slow", "snap", "snow", "some", "sort", "span", "spot", "stay", "step", "stop",
+        "such", "sync", "tabs", "tags", "take", "task", "team", "test", "text", "than",
+        "that", "them", "then", "they", "this", "time", "tool", "trap", "trip", "turn",
+        "type", "unit", "used", "user", "very", "view", "wait", "want", "well", "what",
+        "when", "wiki", "will", "with", "word", "work", "wrap", "year", "your", "zero",
+        "zone", "been"
+    ]
+
+    private static func isPureLetterOrHyphenWord(_ word: String) -> Bool {
+        guard !word.isEmpty else { return false }
+        for ch in word {
+            if ch.isLetter || ch == "-" || ch == " " { continue }
+            return false
+        }
+        return word.contains(where: { $0.isLetter })
+    }
+
+    private static func containsAnyVowel(_ word: String) -> Bool {
+        return word.contains(where: { PhonotacticsMatrix.isVowelChar($0) })
+    }
+
+    private static func isBlockedEnglishDictionaryWord(
+        _ lowerWord: String,
+        customValidator: (@Sendable (String) -> Bool)?
+    ) -> Bool {
+        guard lowerWord.count >= 2,
+              lowerWord.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+            return false
+        }
+        if EnglishRestoreDetector.isEnglishKeyword(lowerWord) || commonEnglishGuardWords.contains(lowerWord) {
+            return true
+        }
+        if let validator = customValidator ?? Self.systemEnglishWordValidator {
+            return validator(lowerWord)
+        }
+        return false
+    }
+
     public static func classifyCorrection(
         rawKeysBeforeBackspace: String,
         displayedBeforeBackspace: String,
         finalCommittedText: String,
-        wasBypassedBeforeBackspace: Bool = false
+        wasBypassedBeforeBackspace: Bool = false,
+        isValidEnglishWord: (@Sendable (String) -> Bool)? = nil
     ) -> (category: CorrectionCategory, trigger: String, replacement: String, isBypass: Bool, isPreserve: Bool)? {
         let beforeDisplay = displayedBeforeBackspace
             .precomposedStringWithCanonicalMapping
@@ -300,18 +438,34 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
 
         // Case 3: Recurring Personal Typo (e.g. "teh" -> "the", "kohong" -> "không", "thya" -> "thay")
         // Noise filtering for personalTypo:
-        // 1. Reject single-character tokens, trailing technical separators (e.g. "cp/" -> "cpu"), or large length disparities
+        // 1. Reject single-character tokens, digits/technical symbols (e.g. "5GHZ", "2.4GHZ", "leg0", "cp/"),
+        //    or large length disparities.
         let effectiveLen1 = hasDiacriticsNow ? min(s1.count, uCollapsedTelex.count) : s1.count
         if s1.count < 2 || s2.count < 2 || abs(effectiveLen1 - s2.count) > 2 {
             return nil
         }
-        if s1.contains("/") || s2.contains("/") {
+        if !isPureLetterOrHyphenWord(s1) || !isPureLetterOrHyphenWord(s2) {
             return nil
         }
-        if let last1 = s1.last, EnglishRestoreDetector.isTechnicalSeparator(last1) {
+        if s1.hasPrefix("-") || s1.hasSuffix("-") || s2.hasPrefix("-") || s2.hasSuffix("-") {
             return nil
         }
-        if let last2 = s2.last, EnglishRestoreDetector.isTechnicalSeparator(last2) {
+        // 1b. Reject short consonant-only acronyms or capitalized proper-noun abbreviations (<= 3 chars),
+        //     e.g. "gvn" -> "gvcn", "mpc" -> "mcp", "Phn" -> "Phan", while preserving real typos ("teh" -> "the", "lgo" -> "log").
+        if min(s1.count, s2.count) <= 3 {
+            if !containsAnyVowel(s1) || !containsAnyVowel(s2) {
+                return nil
+            }
+            let isCapitalizedShorthand = beforeDisplay.first?.isUppercase == true
+                && committed.first?.isUppercase == true
+                && s1.count != s2.count
+            if isCapitalizedShorthand {
+                return nil
+            }
+        }
+        // 1c. Reject broken diacritic-undo artifacts where displayed text had Vietnamese diacritics
+        //     plus an invalid Vietnamese trailing Telex consonant like 'f', 'j', 'w', 'z' (e.g. "đeef" -> "đều").
+        if hadDiacritics, let last1 = s1.last, ["f", "j", "w", "z"].contains(last1) {
             return nil
         }
         // 2. For 2-character tokens, only allow pure 2-letter ASCII -> 2-letter ASCII typos (e.g. "im" -> "in"),
@@ -331,39 +485,35 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
         if (s1.hasPrefix(s2) || u1.hasPrefix(u2)) && s1.count > s2.count {
             return nil
         }
-        // 4. Reject prefix extensions and mid-word backspace continuations (e.g. "wings" -> "wingspan",
-        //    "devo" -> "devtools", "chi" -> "chip", "vie" -> "video", "overwar" -> "overwater",
-        //    "minibeass" -> "minibeasts", "djaa" -> "dấu", "Tah" -> "Tạo"),
-        //    except when completing a bound Vietnamese syllable that cannot stand alone (e.g. "việ" -> "việt").
-        let isCompletingBoundVietnamese = hadDiacritics && hasDiacriticsNow && isBoundIncompleteVietnameseSyllable(s1)
-        if !isCompletingBoundVietnamese {
-            if (s2.hasPrefix(s1) || u2.hasPrefix(u1)) && s2.count > s1.count {
+        // 4. Reject prefix extensions and mid-word backspace continuations unconditionally
+        //    (e.g. "wings" -> "wingspan", "devo" -> "devtools", "tiê" -> "tiếp", "liệ" -> "liệt", "việ" -> "việt").
+        if (s2.hasPrefix(s1) || u2.hasPrefix(u1)) && s2.count > s1.count {
+            return nil
+        }
+        if !hadDiacritics && hasDiacriticsNow && u2.hasPrefix(uCollapsedTelex) && u2.count > uCollapsedTelex.count {
+            return nil
+        }
+        if !hadDiacritics && hasDiacriticsNow,
+           let lastU2 = u2.last,
+           !u1.contains(lastU2) && !r1.contains(lastU2) && distCollapsedTelex >= 2 {
+            return nil
+        }
+        if !hadDiacritics && hasDiacriticsNow && maxLen <= 3 && distDirect > 1 && distTelex > 1 {
+            return nil
+        }
+        if s2.count >= s1.count + 2 {
+            return nil
+        }
+        if s2.count == s1.count + 1 {
+            let isMidWordMistype = u1.last != u2.last
+                || (s2.hasPrefix(s1.dropLast()) && s1.count >= 2 && s1.last == s1.dropLast().last)
+            if isMidWordMistype {
                 return nil
-            }
-            if !hadDiacritics && hasDiacriticsNow && u2.hasPrefix(uCollapsedTelex) && u2.count > uCollapsedTelex.count {
-                return nil
-            }
-            if !hadDiacritics && hasDiacriticsNow,
-               let lastU2 = u2.last,
-               !u1.contains(lastU2) && !r1.contains(lastU2) && distCollapsedTelex >= 2 {
-                return nil
-            }
-            if !hadDiacritics && hasDiacriticsNow && maxLen <= 3 && distDirect > 1 && distTelex > 1 {
-                return nil
-            }
-            if s2.count >= s1.count + 2 {
-                return nil
-            }
-            if s2.count == s1.count + 1 {
-                let isMidWordMistype = u1.last != u2.last
-                    || (s2.hasPrefix(s1.dropLast()) && s1.count >= 2 && s1.last == s1.dropLast().last)
-                if isMidWordMistype {
-                    return nil
-                }
             }
         }
-        // 5. Reject when the deleted token is already a known English keyword or Romaji word (unless fixing internal mixed-case like "iphone" -> "iPhone")
-        if isKnownBypassWord && s1 != s2 {
+        // 5. Reject when the deleted token is already a valid English word or Romaji word
+        //    (e.g. "all" -> "call", "cash" -> "cách", "plan" -> "quan"), unless fixing internal mixed-case ("iphone" -> "iPhone").
+        if (isKnownBypassWord || isBlockedEnglishDictionaryWord(s1, customValidator: isValidEnglishWord)) && s1 != s2 {
             return nil
         }
         // 6. Reject when deleting a valid complete Vietnamese word to write a different word
@@ -492,14 +642,15 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
             rawKeysBeforeBackspace: rawKeysBeforeBackspace,
             displayedBeforeBackspace: displayedBeforeBackspace,
             finalCommittedText: finalCommittedText,
-            wasBypassedBeforeBackspace: wasBypassedBeforeBackspace
+            wasBypassedBeforeBackspace: wasBypassedBeforeBackspace,
+            isValidEnglishWord: isValidEnglishWord
         ) else {
             return nil
         }
 
         return lock.withLock {
             let entryId = "\(classification.category.rawValue):\(classification.trigger)->\(classification.replacement.lowercased())"
-            let now = Date()
+            let now = nowProvider()
 
             var entry: TypingErrorEntry
             if let existing = entries[entryId] {
@@ -524,9 +675,29 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
             }
             entries[entryId] = entry
 
-            // Update or create rule
+            // Update or create rule with 2-tier approval:
+            // - imeFriction auto-activates at count >= 3
+            // - personalTypo enters pending approval at count >= 3 unless already approved
             let ruleId = "rule:\(classification.category.rawValue):\(classification.trigger)"
-            var rule = rules[ruleId] ?? LearnedRule(
+            let existingRule = rules[ruleId]
+            let isRejected = existingRule?.isRejected ?? false
+            let isApproved: Bool
+            if classification.category == .imeFriction {
+                isApproved = true
+            } else {
+                isApproved = existingRule?.isApproved ?? false
+            }
+
+            let isEnabled: Bool
+            if isRejected {
+                isEnabled = false
+            } else if classification.category == .imeFriction {
+                isEnabled = (entry.count >= 3)
+            } else {
+                isEnabled = isApproved && (entry.count >= 3)
+            }
+
+            var rule = existingRule ?? LearnedRule(
                 id: ruleId,
                 trigger: classification.trigger,
                 replacement: classification.replacement,
@@ -534,19 +705,89 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
                 count: entry.count,
                 isBypassTransform: classification.isBypass,
                 isPreserveVietnamese: classification.isPreserve,
-                isEnabled: (entry.count >= 3)
+                isEnabled: isEnabled,
+                isApproved: isApproved,
+                isRejected: isRejected
             )
             rule.count = entry.count
             rule.replacement = classification.replacement
             rule.isBypassTransform = classification.isBypass
             rule.isPreserveVietnamese = classification.isPreserve
-            rule.isEnabled = (entry.count >= 3)
+            rule.isApproved = isApproved
+            rule.isRejected = isRejected
+            rule.isEnabled = isEnabled
             rules[ruleId] = rule
 
             rebuildLookupTablesLocked()
             scheduleSaveLocked()
 
             return entry
+        }
+    }
+
+    // MARK: - Rule Approval & Management
+    @discardableResult
+    public func approveRule(id: String) -> Bool {
+        return lock.withLock {
+            guard var rule = rules[id] else { return false }
+            rule.isApproved = true
+            rule.isRejected = false
+            rule.isEnabled = (rule.count >= 3)
+            rules[id] = rule
+            rebuildLookupTablesLocked()
+            scheduleSaveLocked()
+            DiagnosticLogger.shared.info(.adaptive, "Rule approved category=\(rule.category.rawValue) count=\(rule.count)")
+            return true
+        }
+    }
+
+    @discardableResult
+    public func rejectRule(id: String) -> Bool {
+        return lock.withLock {
+            guard var rule = rules[id] else { return false }
+            rule.isApproved = false
+            rule.isRejected = true
+            rule.isEnabled = false
+            rules[id] = rule
+            rebuildLookupTablesLocked()
+            scheduleSaveLocked()
+            DiagnosticLogger.shared.info(.adaptive, "Rule rejected category=\(rule.category.rawValue) count=\(rule.count)")
+            return true
+        }
+    }
+
+    @discardableResult
+    public func setRuleEnabled(id: String, enabled: Bool) -> Bool {
+        return lock.withLock {
+            guard var rule = rules[id] else { return false }
+            rule.isEnabled = enabled
+            if enabled {
+                rule.isApproved = true
+                rule.isRejected = false
+            }
+            rules[id] = rule
+            rebuildLookupTablesLocked()
+            scheduleSaveLocked()
+            DiagnosticLogger.shared.info(.adaptive, "Rule toggled category=\(rule.category.rawValue) enabled=\(enabled)")
+            return true
+        }
+    }
+
+    @discardableResult
+    public func deleteRule(id: String) -> Bool {
+        return lock.withLock {
+            guard let rule = rules.removeValue(forKey: id) else { return false }
+            let prefix = "\(rule.category.rawValue):\(rule.trigger.lowercased())->\(rule.replacement.lowercased())"
+            let triggerPrefix = "\(rule.category.rawValue):\(rule.trigger.lowercased())-> "
+            for key in Array(entries.keys) {
+                if key == prefix || key.hasPrefix("\(rule.category.rawValue):\(rule.trigger.lowercased())->") || key == triggerPrefix {
+                    entries.removeValue(forKey: key)
+                }
+            }
+            rebuildLookupTablesLocked()
+            scheduleSaveLocked()
+            DiagnosticLogger.shared.info(.adaptive, "Rule deleted category=\(rule.category.rawValue)")
+            return true
         }
     }
 
@@ -593,6 +834,7 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
 
             rebuildLookupTablesLocked()
             scheduleSaveLocked()
+            DiagnosticLogger.shared.info(.adaptive, "Rule demoted via self-healing category=\(category.rawValue) newCount=\(rule.count)")
             return true
         }
     }
@@ -603,7 +845,7 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
         var preserve: Set<String> = []
         var typos: [String: String] = [:]
 
-        for rule in rules.values where rule.isEnabled && rule.count >= 3 {
+        for rule in rules.values where rule.isEnabled && rule.isApproved && !rule.isRejected && rule.count >= 3 {
             let trig = rule.trigger.lowercased()
             switch rule.category {
             case .imeFriction:
@@ -666,13 +908,25 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
                 rebuildLookupTablesLocked()
 
                 let sanitizedEntryIds = entries.keys.sorted()
+                let activeCount = rules.values.filter { $0.isEnabled && $0.isApproved && !$0.isRejected && $0.count >= 3 }.count
+                let pendingCount = rules.values.filter { $0.category == .personalTypo && !$0.isApproved && !$0.isRejected && $0.count >= 3 }.count
                 if entries.count != originalEntriesCount
                     || rules.count != originalRulesCount
                     || sanitizedEntryIds != originalEntryIds {
                     saveToFileSyncLocked()
+                    DiagnosticLogger.shared.info(
+                        .adaptive,
+                        "Sanitized typing_error_log.json entries=\(originalEntriesCount)->\(entries.count) active=\(activeCount) pending=\(pendingCount)"
+                    )
+                } else {
+                    DiagnosticLogger.shared.info(
+                        .adaptive,
+                        "Loaded typing_error_log.json entries=\(entries.count) active=\(activeCount) pending=\(pendingCount)"
+                    )
                 }
             } catch {
                 NSLog("VietFlow AdaptiveLearner: Failed to load typing_error_log.json: \(error.localizedDescription)")
+                DiagnosticLogger.shared.error(.adaptive, "Failed to load typing_error_log.json: \(error.localizedDescription)")
                 entries.removeAll(keepingCapacity: true)
                 rules.removeAll(keepingCapacity: true)
                 rebuildLookupTablesLocked()
@@ -706,10 +960,17 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
     private func sanitizeAndMigrateLocked() {
         var cleanedEntries: [String: TypingErrorEntry] = [:]
         var cleanedRules: [String: LearnedRule] = [:]
+        let now = nowProvider()
 
         let sortedOriginalEntries = entries.values.sorted(by: { $0.id < $1.id })
         for entry in sortedOriginalEntries {
             guard entry.count > 0 else { continue }
+
+            // Auto-prune stale single-occurrence (count == 1) entries older than 30 days
+            if entry.count == 1 && now.timeIntervalSince(entry.lastSeen) > Self.singleOccurrenceTTL {
+                continue
+            }
+
             let rawLower = entry.rawKeysBeforeBackspace
                 .precomposedStringWithCanonicalMapping
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -727,7 +988,8 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
                 rawKeysBeforeBackspace: entry.rawKeysBeforeBackspace,
                 displayedBeforeBackspace: entry.displayedBeforeBackspace,
                 finalCommittedText: entry.finalCommittedText,
-                wasBypassedBeforeBackspace: (entry.category == .imeFriction)
+                wasBypassedBeforeBackspace: (entry.category == .imeFriction),
+                isValidEnglishWord: isValidEnglishWord
             ) else {
                 continue
             }
@@ -765,11 +1027,31 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
             let mergedEntry = cleanedEntries[newEntryId]!
             let ruleId = "rule:\(classification.category.rawValue):\(classification.trigger)"
             let priorRule = rules[ruleId]
-            let isRuleEnabled: Bool
-            if let prior = priorRule, prior.count >= 3 && !prior.isEnabled {
-                isRuleEnabled = false
+            let isRejected = priorRule?.isRejected ?? false
+            let isApproved: Bool
+            if classification.category == .imeFriction {
+                isApproved = !isRejected
+            } else if let prior = priorRule {
+                isApproved = prior.isApproved
             } else {
-                isRuleEnabled = (mergedEntry.count >= 3) && mergedEntry.isEnabled
+                isApproved = false
+            }
+
+            let isRuleEnabled: Bool
+            if isRejected {
+                isRuleEnabled = false
+            } else if classification.category == .imeFriction {
+                if let prior = priorRule, prior.count >= 3 && !prior.isEnabled {
+                    isRuleEnabled = false
+                } else {
+                    isRuleEnabled = (mergedEntry.count >= 3) && mergedEntry.isEnabled
+                }
+            } else {
+                if let prior = priorRule, prior.isApproved && prior.count >= 3 && !prior.isEnabled {
+                    isRuleEnabled = false
+                } else {
+                    isRuleEnabled = isApproved && (mergedEntry.count >= 3) && mergedEntry.isEnabled
+                }
             }
 
             cleanedRules[ruleId] = LearnedRule(
@@ -780,7 +1062,10 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
                 count: mergedEntry.count,
                 isBypassTransform: classification.isBypass,
                 isPreserveVietnamese: classification.isPreserve,
-                isEnabled: isRuleEnabled
+                isEnabled: isRuleEnabled,
+                isApproved: isApproved,
+                isRejected: isRejected,
+                lastApplied: priorRule?.lastApplied
             )
         }
 
@@ -812,6 +1097,7 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
             try data.write(to: fileURL, options: .atomic)
         } catch {
             NSLog("VietFlow AdaptiveLearner: Failed to save typing_error_log.json: \(error.localizedDescription)")
+            DiagnosticLogger.shared.error(.adaptive, "Failed to save typing_error_log.json: \(error.localizedDescription)")
         }
     }
 
@@ -840,6 +1126,7 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
                 try data.write(to: targetURL, options: .atomic)
             } catch {
                 NSLog("VietFlow AdaptiveLearner: Background save failed: \(error.localizedDescription)")
+                DiagnosticLogger.shared.error(.adaptive, "Background save failed: \(error.localizedDescription)")
             }
         }
 
@@ -864,6 +1151,7 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
             rebuildLookupTablesLocked()
             saveToFileSyncLocked()
         }
+        DiagnosticLogger.shared.info(.adaptive, "Cleared all adaptive learning entries and rules")
     }
 
     // MARK: - String Utilities
