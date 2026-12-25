@@ -1864,7 +1864,7 @@ public final class BambooEngine: VietnameseEngineProtocol, @unchecked Sendable {
         if !tokenDidBackspace && (!prevDisplay.isEmpty || !wordRawKeys.isEmpty) {
             preBackspaceSnapshot = PreBackspaceSnapshot(
                 displayedText: prevDisplay,
-                rawKeys: String(wordRawKeys),
+                rawKeys: sanitizedRawKeysForSnapshot(wordRawKeys),
                 wasBypassed: isBypassed
             )
             tokenDidBackspace = true
@@ -1888,7 +1888,7 @@ public final class BambooEngine: VietnameseEngineProtocol, @unchecked Sendable {
                     tokenDidBackspace = true
                     preBackspaceSnapshot = PreBackspaceSnapshot(
                         displayedText: snapshot.committedPrefix + snapshot.activePreedit,
-                        rawKeys: String(snapshot.wordRawKeys),
+                        rawKeys: sanitizedRawKeysForSnapshot(snapshot.wordRawKeys),
                         wasBypassed: snapshot.isBypassed
                     )
                     return true
@@ -2111,7 +2111,7 @@ public final class BambooEngine: VietnameseEngineProtocol, @unchecked Sendable {
                 if !tokenDidBackspace {
                     preBackspaceSnapshot = PreBackspaceSnapshot(
                         displayedText: currentDisplay,
-                        rawKeys: String(wordRawKeys),
+                        rawKeys: sanitizedRawKeysForSnapshot(wordRawKeys),
                         wasBypassed: true
                     )
                     tokenDidBackspace = true
@@ -2132,6 +2132,32 @@ public final class BambooEngine: VietnameseEngineProtocol, @unchecked Sendable {
     }
 
     /// Synthesizes canonical raw keystrokes that correspond 1-to-1 with a displayed Vietnamese syllable.
+    public struct DiagnosticTelemetry: Sendable {
+        public let bufferLength: Int
+        public let isBypassed: Bool
+        public let didUndoTone: Bool
+        public let didUndoDiacritic: Bool
+    }
+
+    /// Returns anonymized structural engine state for optional Debug diagnostics (never exposes user text).
+    public var diagnosticTelemetry: DiagnosticTelemetry {
+        lock.withLock {
+            DiagnosticTelemetry(
+                bufferLength: committedPrefix.count + activePreedit.count,
+                isBypassed: isBypassed,
+                didUndoTone: transformState.didUndoTone,
+                didUndoDiacritic: transformState.didUndoDiacritic
+            )
+        }
+    }
+
+    private func sanitizedRawKeysForSnapshot(_ keys: [Character]) -> String {
+        guard keys.contains(where: { !$0.isASCII }) else {
+            return String(keys)
+        }
+        return String(Self.canonicalRawKeys(for: String(keys), method: _config.inputMethod))
+    }
+
     private static func canonicalRawKeys(for text: String, method: InputMethod) -> [Character] {
         guard !text.isEmpty else { return [] }
         var keys: [Character] = []

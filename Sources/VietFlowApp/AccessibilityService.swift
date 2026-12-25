@@ -9,6 +9,7 @@
 import AppKit
 import ApplicationServices
 import Combine
+import VietFlowEngine
 
 public extension Notification.Name {
     static let vietFlowAccessibilityStatusChanged = Notification.Name("vietFlowAccessibilityStatusChanged")
@@ -50,8 +51,15 @@ public final class AccessibilityService: ObservableObject, @unchecked Sendable {
             do {
                 try process.run()
                 process.waitUntilExit()
-                return process.terminationStatus == 0
+                let success = (process.terminationStatus == 0)
+                if success {
+                    DiagnosticLogger.shared.info(.accessibility, "tccutil reset Accessibility succeeded bundleId=\(bundleId)")
+                } else {
+                    DiagnosticLogger.shared.warning(.accessibility, "tccutil reset Accessibility failed status=\(process.terminationStatus) bundleId=\(bundleId)")
+                }
+                return success
             } catch {
+                DiagnosticLogger.shared.error(.accessibility, "tccutil reset Accessibility threw error=\(error.localizedDescription)")
                 return false
             }
         },
@@ -60,9 +68,11 @@ public final class AccessibilityService: ObservableObject, @unchecked Sendable {
                NSWorkspace.shared.open(url) {
                 return
             }
-            if let fallbackURL = URL(string: "x-apple.systempreferences:com.apple.preference.security") {
-                NSWorkspace.shared.open(fallbackURL)
+            if let fallbackURL = URL(string: "x-apple.systempreferences:com.apple.preference.security"),
+               NSWorkspace.shared.open(fallbackURL) {
+                return
             }
+            DiagnosticLogger.shared.warning(.accessibility, "Failed to open macOS Accessibility System Settings")
         },
         dispatchQueue: DispatchQueue = .main
     ) {
@@ -124,6 +134,7 @@ public final class AccessibilityService: ObservableObject, @unchecked Sendable {
             let current = self.accessibilityChecker()
             if self.isTrusted != current {
                 self.isTrusted = current
+                DiagnosticLogger.shared.info(.accessibility, "Accessibility trust status changed trusted=\(current)")
                 NotificationCenter.default.post(name: .vietFlowAccessibilityStatusChanged, object: self)
             }
         }
@@ -180,6 +191,7 @@ public final class AccessibilityService: ObservableObject, @unchecked Sendable {
     }
 
     /// Handles stale ad-hoc CDHash TCC state on startup once per binary signature.
+    /// Only records the binary signature marker when tccutil reset succeeds so failed resets can retry.
     @discardableResult
     public func handleStartupTCCResetIfNeeded(signatureOverride: String? = nil) -> Bool {
         if !isAccessibilityTrusted {
@@ -188,11 +200,41 @@ public final class AccessibilityService: ObservableObject, @unchecked Sendable {
             let lastReset = UserDefaults.standard.string(forKey: defaultsKey)
             if lastReset != currentSig {
                 let didReset = resetAccessibilityPermission()
-                UserDefaults.standard.set(currentSig, forKey: defaultsKey)
+                if didReset {
+                    UserDefaults.standard.set(currentSig, forKey: defaultsKey)
+                }
                 return didReset
             }
         }
         return false
+    }
+
+    /// Runs startup TCC reset off the main thread to avoid stalling UI/RunLoop during launch.
+    public func handleStartupTCCResetIfNeededAsync(
+        signatureOverride: String? = nil,
+        completion: @escaping (Bool) -> Void
+    ) {
+        guard !isAccessibilityTrusted else {
+            dispatchQueue.async { completion(false) }
+            return
+        }
+        let defaultsKey = "VietFlowLastTCCResetBuild"
+        let currentSig = signatureOverride ?? Self.currentBinarySignature()
+        let lastReset = UserDefaults.standard.string(forKey: defaultsKey)
+        guard lastReset != currentSig else {
+            dispatchQueue.async { completion(false) }
+            return
+        }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let didReset = self.resetAccessibilityPermission()
+            if didReset {
+                UserDefaults.standard.set(currentSig, forKey: defaultsKey)
+            }
+            self.dispatchQueue.async {
+                completion(didReset)
+            }
+        }
     }
 }
 

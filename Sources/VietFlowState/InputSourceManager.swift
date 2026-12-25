@@ -8,6 +8,7 @@
 
 import Foundation
 import Carbon
+import VietFlowEngine
 
 public enum InputSourceClassifier {
     private static let foreignIMESubstrings: [String] = [
@@ -128,12 +129,23 @@ public protocol InputSourceManaging: AnyObject, Sendable {
     /// Synchronously check and refresh the current input source from the system
     @discardableResult
     func refreshCurrentInputSource() -> (sourceID: String, isForeign: Bool)
+
+    /// Fast hot-path check that may return a recently cached input source to avoid per-keystroke Carbon TIS syscalls
+    @discardableResult
+    func refreshCurrentInputSourceIfNeeded() -> (sourceID: String, isForeign: Bool)
     
     /// Start listening to system-wide input source change notifications
     func startObserving()
     
     /// Stop listening to system-wide input source change notifications
     func stopObserving()
+}
+
+public extension InputSourceManaging {
+    @discardableResult
+    func refreshCurrentInputSourceIfNeeded() -> (sourceID: String, isForeign: Bool) {
+        return refreshCurrentInputSource()
+    }
 }
 
 public final class SystemInputSourceManager: InputSourceManaging, @unchecked Sendable {
@@ -151,6 +163,8 @@ public final class SystemInputSourceManager: InputSourceManaging, @unchecked Sen
     
     private var isObserving: Bool = false
     private let lock = NSLock()
+    private var lastRefreshTimestamp: CFAbsoluteTime = 0
+    private let hotPathRefreshInterval: CFTimeInterval = 0.25
     
     public init() {
         _ = refreshCurrentInputSource()
@@ -194,6 +208,19 @@ public final class SystemInputSourceManager: InputSourceManaging, @unchecked Sen
     }
     
     @discardableResult
+    public func refreshCurrentInputSourceIfNeeded() -> (sourceID: String, isForeign: Bool) {
+        lock.lock()
+        let now = CFAbsoluteTimeGetCurrent()
+        if !currentInputSourceID.isEmpty && (now - lastRefreshTimestamp) < hotPathRefreshInterval {
+            let cached = (currentInputSourceID, isCurrentSourceForeign)
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        return refreshCurrentInputSource()
+    }
+
+    @discardableResult
     public func refreshCurrentInputSource() -> (sourceID: String, isForeign: Bool) {
         lock.lock()
         
@@ -227,9 +254,11 @@ public final class SystemInputSourceManager: InputSourceManaging, @unchecked Sen
         currentInputSourceID = sourceID
         currentInputSourceType = sourceType
         isCurrentSourceForeign = foreign
+        lastRefreshTimestamp = CFAbsoluteTimeGetCurrent()
         lock.unlock()
         
         if changed {
+            DiagnosticLogger.shared.info(.inputSource, "Input source changed id=\(sourceID) foreign=\(foreign)")
             onInputSourceChanged?(sourceID, foreign)
         }
         

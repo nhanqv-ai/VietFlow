@@ -322,10 +322,80 @@ public struct SettingsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Đã ghi nhận \(stateManager.adaptiveLoggedPatternsCount) mẫu lỗi, \(stateManager.adaptiveActiveRulesCount) quy tắc đang kích hoạt.")
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Đã ghi nhận \(stateManager.adaptiveLoggedPatternsCount) mẫu lỗi, \(stateManager.adaptiveActiveRulesCount) quy tắc đang bật, \(stateManager.adaptivePendingRulesCount) chờ duyệt.")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if !stateManager.adaptivePendingRules.isEmpty {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("Quy tắc chờ duyệt (lỗi gõ cá nhân):")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(.orange)
+
+                                ForEach(stateManager.adaptivePendingRules.prefix(5)) { rule in
+                                    HStack(spacing: 6) {
+                                        Text("\(rule.trigger) → \(rule.replacement) (\(rule.count)x)")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Spacer()
+                                        Button("Duyệt") {
+                                            stateManager.approveAdaptiveRule(id: rule.id)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.mini)
+                                        .font(.system(size: 10.5))
+
+                                        Button("Từ chối") {
+                                            stateManager.rejectAdaptiveRule(id: rule.id)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .font(.system(size: 10.5))
+                                    }
+                                }
+                            }
+                            .padding(8)
+                            .background(Color.orange.opacity(0.08))
+                            .cornerRadius(6)
+                        }
+
+                        if !stateManager.adaptiveActiveRules.isEmpty {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("Quy tắc đang kích hoạt:")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(.primary)
+
+                                ForEach(stateManager.adaptiveActiveRules.prefix(6)) { rule in
+                                    HStack(spacing: 6) {
+                                        Text("\(rule.trigger) → \(rule.replacement)")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundColor(rule.isEnabled ? .primary : .secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Spacer()
+                                        Button(rule.isEnabled ? "Tắt" : "Bật") {
+                                            stateManager.setAdaptiveRuleEnabled(id: rule.id, enabled: !rule.isEnabled)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .font(.system(size: 10.5))
+
+                                        Button("Xóa") {
+                                            stateManager.deleteAdaptiveRule(id: rule.id)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .font(.system(size: 10.5))
+                                    }
+                                }
+                            }
+                            .padding(8)
+                            .background(Color.primary.opacity(0.04))
+                            .cornerRadius(6)
+                        }
 
                         HStack(spacing: 8) {
                             Button("Mở file log") {
@@ -1168,6 +1238,33 @@ public struct SettingsView: View {
                         Spacer()
 
                         updateStatusLabel
+                    }
+                }
+            }
+
+            // Card 3: Diagnostics & Runtime Logging
+            cardView {
+                Text("Chẩn đoán & Nhật ký hệ thống")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.primary)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Bật log chẩn đoán chi tiết (Debug)", isOn: $stateManager.diagnosticDebugLoggingEnabled)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 11.5))
+
+                    Text("Chỉ ghi sự kiện kỹ thuật (EventTap, quyền Trợ năng, chuyển app, độ trễ). Tuyệt đối không ghi ký tự hay nội dung bạn gõ.")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
+                        Button("Mở thư mục log chẩn đoán") {
+                            stateManager.openDiagnosticLogDirectory()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .font(.system(size: 11))
                     }
                 }
             }
