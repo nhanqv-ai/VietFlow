@@ -22,8 +22,44 @@ public enum ShortcutEventSource: String, Equatable, Sendable {
     case globalMonitor = "globalMonitor"
 }
 
+public struct InjectionPacingProfile: Equatable, Sendable {
+    public let betweenBackspacesUs: UInt32
+    public let afterBackspacesUs: UInt32
+    public let betweenCharsUs: UInt32
+    public let afterInsertUs: UInt32
+
+    public static let none = InjectionPacingProfile(
+        betweenBackspacesUs: 0,
+        afterBackspacesUs: 0,
+        betweenCharsUs: 0,
+        afterInsertUs: 0
+    )
+
+    /// Electron / Chromium IDEs (Antigravity IDE, VS Code, Cursor, Windsurf) where xterm.js routes
+    /// raw keyDown directly to PTY while synthetic Unicode events flush asynchronously via hidden <textarea>.
+    public static let electronIDE = InjectionPacingProfile(
+        betweenBackspacesUs: 500,
+        afterBackspacesUs: 1_500,
+        betweenCharsUs: 600,
+        afterInsertUs: 2_000
+    )
+
+    /// Remote Desktop viewers (TeamViewer, AnyDesk, RDP, VNC, Parsec) where Backspace/ASCII keycodes
+    /// and Unicode text travel on separate remote channels and need brief pacing to preserve order.
+    public static let remoteDesktop = InjectionPacingProfile(
+        betweenBackspacesUs: 1_500,
+        afterBackspacesUs: 4_000,
+        betweenCharsUs: 1_500,
+        afterInsertUs: 5_000
+    )
+
+    public var isActive: Bool {
+        betweenBackspacesUs > 0 || afterBackspacesUs > 0 || betweenCharsUs > 0 || afterInsertUs > 0
+    }
+}
+
 public final class EventTapManager: @unchecked Sendable {
-    public static let shared = EventTapManager()
+    public static let shared = EventTapManager(metricsTracker: .shared)
     
     private var machPort: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -46,6 +82,87 @@ public final class EventTapManager: @unchecked Sendable {
     
     /// Allows unit tests to deterministically simulate an active CGEventTap without TCC privileges
     public var simulateEventTapActiveForTesting: Bool = false
+
+    /// Allows disabling micro-pacing sleeps in tests or diagnostics
+    public var isAppAwarePacingEnabled: Bool = true
+
+    /// Allows disabling Chromium/Spotlight AX autocomplete fix in tests or diagnostics
+    public var isAutocompleteFixEnabled: Bool = true
+
+    /// Queries the currently focused UI element's selected text length via macOS Accessibility API.
+    /// Injectable for deterministic headless unit testing.
+    public var focusedSelectionLengthProvider: () -> Int = {
+        EventTapManager.queryFocusedSelectedTextLength()
+    }
+
+    /// Returns true for Chromium-based browsers and macOS Spotlight where inline autocomplete
+    /// highlights a suggested suffix that would otherwise absorb the first synthetic Backspace.
+    public static func isAutocompleteFixEligibleApp(_ bundleId: String) -> Bool {
+        guard !bundleId.isEmpty else { return false }
+        let lower = bundleId.lowercased()
+        return lower == "com.apple.spotlight"
+            || lower.hasPrefix("com.google.chrome")
+            || lower.hasPrefix("com.brave.browser")
+            || lower.hasPrefix("com.microsoft.edgemac")
+            || lower == "company.thebrowser.browser"
+            || lower.hasPrefix("org.chromium.chromium")
+            || lower.hasPrefix("com.vivaldi.vivaldi")
+            || lower.hasPrefix("com.operasoftware.opera")
+    }
+
+    /// Reads AXSelectedTextRange.length of the system-wide focused UI element (returns 0 on any failure).
+    public static func queryFocusedSelectedTextLength() -> Int {
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedElement = focusedRef else {
+            return 0
+        }
+        var rangeRef: CFTypeRef?
+        let axElement = focusedElement as! AXUIElement
+        guard AXUIElementCopyAttributeValue(axElement, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let axValueRef = rangeRef,
+              CFGetTypeID(axValueRef) == AXValueGetTypeID() else {
+            return 0
+        }
+        var range = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(axValueRef as! AXValue, .cfRange, &range) else {
+            return 0
+        }
+        return max(0, range.length)
+    }
+
+    /// Resolves the appropriate injection pacing profile for the active application's bundle identifier.
+    public static func injectionPacingProfile(for bundleId: String) -> InjectionPacingProfile {
+        guard !bundleId.isEmpty else { return .none }
+        let lower = bundleId.lowercased()
+
+        // Remote Desktop viewers (separate KeyCode vs Unicode network channels)
+        if lower.hasPrefix("com.teamviewer.")
+            || lower.contains("anydesk")
+            || lower.hasPrefix("com.microsoft.rdc")
+            || lower.hasPrefix("com.realvnc.")
+            || lower == "com.apple.screensharing"
+            || lower.hasPrefix("com.nomachine.")
+            || lower.hasPrefix("tv.parsec.")
+            || lower.hasPrefix("com.rustdesk.")
+            || lower.hasPrefix("com.splashtop.") {
+            return .remoteDesktop
+        }
+
+        // Electron / Chromium IDEs with xterm.js integrated terminals
+        if lower.hasPrefix("com.google.antigravity")
+            || lower.hasPrefix("com.microsoft.vscode")
+            || lower == "com.todesktop.230313mzl4w4u92"
+            || lower.contains(".cursor")
+            || lower.hasPrefix("com.exafunction.windsurf")
+            || lower.hasPrefix("com.vscodium")
+            || lower.hasPrefix("com.github.electron") {
+            return .electronIDE
+        }
+
+        return .none
+    }
     
     /// True when the low-level CGEventTap mach port is created and enabled
     public var isEventTapActive: Bool {
@@ -71,17 +188,20 @@ public final class EventTapManager: @unchecked Sendable {
     public let stateManager: AppStateManager
     public let stateMachine: ModifierChordStateMachine
     public let hotKeyManager: HotKeyManaging
+    public var metricsTracker: UXMetricsTracker?
     
     private var cancellables = Set<AnyCancellable>()
     
     public init(
         engine: BambooEngine = BambooEngine(adaptiveLearner: .shared),
         stateManager: AppStateManager = .shared,
-        hotKeyManager: HotKeyManaging = CarbonHotKeyManager.shared
+        hotKeyManager: HotKeyManaging = CarbonHotKeyManager.shared,
+        metricsTracker: UXMetricsTracker? = nil
     ) {
         self.engine = engine
         self.stateManager = stateManager
         self.hotKeyManager = hotKeyManager
+        self.metricsTracker = metricsTracker
         self.stateMachine = ModifierChordStateMachine(shortcut: stateManager.modifierChord)
         
         guard let source = CGEventSource(stateID: .combinedSessionState) else {
@@ -409,6 +529,7 @@ public final class EventTapManager: @unchecked Sendable {
         // 1. Reactive Timeout & Disablement Handling
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             let reason = (type == .tapDisabledByTimeout) ? "timeout" : "userInput"
+            metricsTracker?.recordEventTapTimeout(bundleId: stateManager.activeAppBundleId)
             engine.reset()
             stateMachine.reset()
             if let port = machPort {
@@ -510,6 +631,7 @@ public final class EventTapManager: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         case 51: // Backspace (Delete)
             if stateManager.currentInputMode == .vietnamese && !stateManager.isBlacklistActive {
+                metricsTracker?.recordVietnameseBackspace(bundleId: stateManager.activeAppBundleId)
                 if let revertDelta = engine.handleBackspaceWithRevertDelta() {
                     applyDelta(revertDelta)
                     return nil
@@ -544,6 +666,7 @@ public final class EventTapManager: @unchecked Sendable {
         }
         
         // Process through BambooEngine
+        metricsTracker?.recordVietnameseKeystroke(bundleId: stateManager.activeAppBundleId)
         let shouldTrace = DiagnosticLogger.shared.isDebugDiagnosticEnabled
         let startTime = shouldTrace ? CFAbsoluteTimeGetCurrent() : 0
         if let delta = engine.processKey(typedChar) {
@@ -589,22 +712,72 @@ public final class EventTapManager: @unchecked Sendable {
     // MARK: - Key Injection
     private func applyDelta(_ delta: TextDelta) {
         let injectStart = CFAbsoluteTimeGetCurrent()
+        let activeBundle = stateManager.activeAppBundleId
+        let pacing: InjectionPacingProfile = isAppAwarePacingEnabled
+            ? Self.injectionPacingProfile(for: activeBundle)
+            : .none
+
+        // 0. Chromium / Spotlight Inline Autocomplete Protection:
+        // Only intervene when focused omnibox/search field has an active highlighted suggestion (selectedLength > 0),
+        // clearing the highlighted suggestion via Forward Delete (keyCode 117) before Backspaces run.
+        var usedAutocompleteFix = false
+        if delta.backspaces > 0
+            && isAutocompleteFixEnabled
+            && Self.isAutocompleteFixEligibleApp(activeBundle)
+            && focusedSelectionLengthProvider() > 0 {
+            postVirtualKey(keyCode: 117, unicodeChar: nil)
+            usedAutocompleteFix = true
+            if pacing.betweenBackspacesUs > 0 {
+                usleep(pacing.betweenBackspacesUs)
+            }
+        }
+
         // 1. Post Virtual Backspaces
-        for _ in 0..<delta.backspaces {
+        for i in 0..<delta.backspaces {
             postVirtualKey(keyCode: 51, unicodeChar: nil)
+            if pacing.betweenBackspacesUs > 0 && i + 1 < delta.backspaces {
+                usleep(pacing.betweenBackspacesUs)
+            }
+        }
+
+        let precomposedText = delta.insertText.precomposedStringWithCanonicalMapping
+        let utf16Chars = Array(precomposedText.utf16)
+
+        if delta.backspaces > 0 && !utf16Chars.isEmpty && pacing.afterBackspacesUs > 0 {
+            usleep(pacing.afterBackspacesUs)
         }
         
         // 2. Post Precomposed Unicode Replacement Characters
-        let precomposedText = delta.insertText.precomposedStringWithCanonicalMapping
-        for char in precomposedText.utf16 {
+        for (idx, char) in utf16Chars.enumerated() {
             postVirtualKey(keyCode: 0, unicodeChar: char)
+            if pacing.betweenCharsUs > 0 && idx + 1 < utf16Chars.count {
+                usleep(pacing.betweenCharsUs)
+            }
+        }
+
+        if !utf16Chars.isEmpty && pacing.afterInsertUs > 0 {
+            usleep(pacing.afterInsertUs)
         }
 
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - injectStart) * 1000.0
-        if elapsedMs > 10.0 {
+        let expectedPacingMs = Double(
+            (delta.backspaces > 1 ? UInt32(delta.backspaces - 1) * pacing.betweenBackspacesUs : 0)
+            + (delta.backspaces > 0 && !utf16Chars.isEmpty ? pacing.afterBackspacesUs : 0)
+            + (utf16Chars.count > 1 ? UInt32(utf16Chars.count - 1) * pacing.betweenCharsUs : 0)
+            + (!utf16Chars.isEmpty ? pacing.afterInsertUs : 0)
+        ) / 1000.0
+        let isSpike = elapsedMs > max(10.0, expectedPacingMs + 10.0)
+        metricsTracker?.recordTransformedDelta(
+            bundleId: activeBundle,
+            injectionMs: elapsedMs,
+            usedPacing: pacing.isActive,
+            usedAutocompleteFix: usedAutocompleteFix,
+            wasLatencySpike: isSpike
+        )
+        if isSpike {
             DiagnosticLogger.shared.warning(
                 .eventTap,
-                String(format: "Injection latency spike dtMs=%.2f bs=%d insLen=%d app=%@", elapsedMs, delta.backspaces, precomposedText.count, stateManager.activeAppBundleId)
+                String(format: "Injection latency spike dtMs=%.2f bs=%d insLen=%d app=%@", elapsedMs, delta.backspaces, precomposedText.count, activeBundle)
             )
         }
     }

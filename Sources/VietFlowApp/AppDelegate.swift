@@ -75,6 +75,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
             center.removeAllDeliveredNotifications()
         }
         AdaptiveLearningManager.shared.flushSync()
+        UXMetricsTracker.shared.flushSync()
         DiagnosticLogger.shared.flushSync()
     }
     
