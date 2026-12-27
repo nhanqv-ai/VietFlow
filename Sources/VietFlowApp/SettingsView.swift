@@ -300,6 +300,18 @@ public struct SettingsView: View {
                             .padding(.leading, 18)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Toggle("Tự động tắt tiếng Việt trong ô mật khẩu", isOn: $stateManager.autoDisableInPasswordFields)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 12))
+
+                        Text("Tạm nhường phím thô khi nhập mật khẩu trên trình duyệt (Chrome, Safari, Firefox...), ứng dụng Electron và ô bảo mật macOS.")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                            .padding(.leading, 18)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 

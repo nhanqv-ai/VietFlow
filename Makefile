@@ -3,7 +3,7 @@
 
 SHELL := /bin/bash
 BUILD_DIR := .build
-VERSION ?= 1.3.1
+VERSION ?= 1.4.0
 
 .PHONY: all test app build package install clean help
 

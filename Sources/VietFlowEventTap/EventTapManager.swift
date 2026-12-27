@@ -58,6 +58,31 @@ public struct InjectionPacingProfile: Equatable, Sendable {
     }
 }
 
+/// Snapshot of the currently focused UI element queried via macOS Accessibility API
+/// to accurately identify password fields (`AXSecureTextField`) and preserve protection
+/// if the user clicks a "Show Password" eye toggle on the same input field.
+public struct FocusedFieldSnapshot: @unchecked Sendable {
+    public let isSecureTextField: Bool
+    public let isTextField: Bool
+    public let pid: pid_t
+    public let elementIdentity: AnyObject?
+    public let frame: CGRect?
+
+    public init(
+        isSecureTextField: Bool,
+        isTextField: Bool = true,
+        pid: pid_t = 0,
+        elementIdentity: AnyObject? = nil,
+        frame: CGRect? = nil
+    ) {
+        self.isSecureTextField = isSecureTextField
+        self.isTextField = isTextField
+        self.pid = pid
+        self.elementIdentity = elementIdentity
+        self.frame = frame
+    }
+}
+
 public final class EventTapManager: @unchecked Sendable {
     public static let shared = EventTapManager(metricsTracker: .shared)
     
@@ -93,6 +118,197 @@ public final class EventTapManager: @unchecked Sendable {
     /// Injectable for deterministic headless unit testing.
     public var focusedSelectionLengthProvider: () -> Int = {
         EventTapManager.queryFocusedSelectedTextLength()
+    }
+
+    /// Queries the currently focused UI element via macOS Accessibility API to detect password fields.
+    /// Injectable for deterministic headless unit testing.
+    public var focusedFieldSnapshotProvider: () -> FocusedFieldSnapshot? = {
+        EventTapManager.queryFocusedFieldSnapshot()
+    }
+
+    /// True when the currently focused UI element is detected as a password field (including Show-Password latch).
+    public private(set) var isFocusedSecureTextField: Bool = false
+
+    private var needsSecureFieldRefresh: Bool = true
+    private var latchedSecureElement: AnyObject? = nil
+    private var latchedSecurePID: pid_t = 0
+    private var latchedSecureFrame: CGRect? = nil
+    private var manualAccessibilityEnabledPIDs: Set<pid_t> = []
+
+    /// Returns true for Chromium/Electron apps that require `AXManualAccessibility = true`
+    /// once per PID to expose `<input type="password">` (`AXSecureTextField`) via Accessibility.
+    public static func isManualAccessibilityApp(_ bundleId: String) -> Bool {
+        guard !bundleId.isEmpty else { return false }
+        let lower = bundleId.lowercased()
+        return lower.hasPrefix("com.google.chrome")
+            || lower.hasPrefix("com.brave.browser")
+            || lower.hasPrefix("com.microsoft.edgemac")
+            || lower == "company.thebrowser.browser"
+            || lower.hasPrefix("org.chromium.chromium")
+            || lower.hasPrefix("com.vivaldi.vivaldi")
+            || lower.hasPrefix("com.operasoftware.opera")
+            || lower.hasPrefix("com.google.antigravity")
+            || lower.hasPrefix("com.microsoft.vscode")
+            || lower == "com.todesktop.230313mzl4w4u92"
+            || lower.contains(".cursor")
+            || lower.hasPrefix("com.exafunction.windsurf")
+            || lower.hasPrefix("com.vscodium")
+            || lower == "com.tinyspeck.slackmacgap"
+            || lower == "com.hnc.discord"
+            || lower.hasPrefix("com.github.electron")
+    }
+
+    private func enableManualAccessibilityIfNeeded(for bundleId: String) {
+        guard Self.isManualAccessibilityApp(bundleId),
+              let frontApp = NSWorkspace.shared.frontmostApplication,
+              frontApp.bundleIdentifier == bundleId else {
+            return
+        }
+        let pid = frontApp.processIdentifier
+        guard pid > 0, !manualAccessibilityEnabledPIDs.contains(pid) else { return }
+        manualAccessibilityEnabledPIDs.insert(pid)
+        if manualAccessibilityEnabledPIDs.count > 64 {
+            manualAccessibilityEnabledPIDs.removeAll(keepingCapacity: true)
+            manualAccessibilityEnabledPIDs.insert(pid)
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+
+    /// Queries the focused UI element's role, subrole (`AXSecureTextField`), PID, and geometry.
+    public static func queryFocusedFieldSnapshot() -> FocusedFieldSnapshot? {
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedObj = focusedRef else {
+            return nil
+        }
+        let axElement = focusedObj as! AXUIElement
+
+        var pid: pid_t = 0
+        AXUIElementGetPid(axElement, &pid)
+
+        var subroleRef: CFTypeRef?
+        let subrole: String
+        if AXUIElementCopyAttributeValue(axElement, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+           let str = subroleRef as? String {
+            subrole = str
+        } else {
+            subrole = ""
+        }
+
+        var roleRef: CFTypeRef?
+        let role: String
+        if AXUIElementCopyAttributeValue(axElement, kAXRoleAttribute as CFString, &roleRef) == .success,
+           let str = roleRef as? String {
+            role = str
+        } else {
+            role = ""
+        }
+
+        let isSecure = (subrole == (kAXSecureTextFieldSubrole as String))
+        let isTextField = isSecure
+            || role == (kAXTextFieldRole as String)
+            || role == (kAXComboBoxRole as String)
+            || role == (kAXTextAreaRole as String)
+
+        var frame: CGRect? = nil
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axElement, kAXPositionAttribute as CFString, &posRef) == .success,
+           AXUIElementCopyAttributeValue(axElement, kAXSizeAttribute as CFString, &sizeRef) == .success,
+           let posVal = posRef, let sizeVal = sizeRef,
+           CFGetTypeID(posVal) == AXValueGetTypeID(),
+           CFGetTypeID(sizeVal) == AXValueGetTypeID() {
+            var pt = CGPoint.zero
+            var sz = CGSize.zero
+            if AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+               AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz) {
+                frame = CGRect(origin: pt, size: sz)
+            }
+        }
+
+        return FocusedFieldSnapshot(
+            isSecureTextField: isSecure,
+            isTextField: isTextField,
+            pid: pid,
+            elementIdentity: focusedObj as AnyObject,
+            frame: frame
+        )
+    }
+
+    private static func framesMatchWithinTolerance(_ a: CGRect?, _ b: CGRect?, tolerance: CGFloat = 3.0) -> Bool {
+        guard let a = a, let b = b, a.width > 0, a.height > 0 else { return false }
+        return abs(a.origin.x - b.origin.x) <= tolerance
+            && abs(a.origin.y - b.origin.y) <= tolerance
+            && abs(a.size.width - b.size.width) <= tolerance
+            && abs(a.size.height - b.size.height) <= tolerance
+    }
+
+    /// Evaluates whether the currently focused UI element is a password field,
+    /// maintaining protection if the user clicks a "Show Password" eye icon on the same input.
+    public func refreshFocusedSecureFieldState() {
+        guard stateManager.autoDisableInPasswordFields else {
+            clearSecureFieldLatch()
+            return
+        }
+
+        let previous = isFocusedSecureTextField
+        guard let snapshot = focusedFieldSnapshotProvider() else {
+            clearSecureFieldLatch()
+            if previous {
+                DiagnosticLogger.shared.info(.eventTap, "Password field bypass state changed active=false app=\(stateManager.activeAppBundleId)")
+            }
+            return
+        }
+
+        if snapshot.isSecureTextField {
+            isFocusedSecureTextField = true
+            latchedSecureElement = snapshot.elementIdentity
+            latchedSecurePID = snapshot.pid
+            latchedSecureFrame = snapshot.frame
+        } else if isFocusedSecureTextField {
+            // Preserve protection if focus stayed on the exact same input field after toggling "Show Password"
+            // (web forms switch <input type="password"> -> type="text" on the same element/frame).
+            let sameElement: Bool
+            if let currentEl = snapshot.elementIdentity, let latchedEl = latchedSecureElement {
+                sameElement = CFEqual(currentEl, latchedEl)
+            } else {
+                sameElement = false
+            }
+            let sameFieldGeometry = snapshot.isTextField
+                && snapshot.pid != 0
+                && snapshot.pid == latchedSecurePID
+                && Self.framesMatchWithinTolerance(snapshot.frame, latchedSecureFrame)
+
+            if sameElement || sameFieldGeometry {
+                isFocusedSecureTextField = true
+                if snapshot.elementIdentity != nil {
+                    latchedSecureElement = snapshot.elementIdentity
+                }
+                if snapshot.frame != nil {
+                    latchedSecureFrame = snapshot.frame
+                }
+            } else {
+                clearSecureFieldLatch()
+            }
+        } else {
+            clearSecureFieldLatch()
+        }
+
+        if isFocusedSecureTextField != previous {
+            DiagnosticLogger.shared.info(
+                .eventTap,
+                "Password field bypass state changed active=\(isFocusedSecureTextField) app=\(stateManager.activeAppBundleId)"
+            )
+        }
+    }
+
+    private func clearSecureFieldLatch() {
+        isFocusedSecureTextField = false
+        latchedSecureElement = nil
+        latchedSecurePID = 0
+        latchedSecureFrame = nil
     }
 
     /// Returns true for Chromium-based browsers and macOS Spotlight where inline autocomplete
@@ -286,6 +502,26 @@ public final class EventTapManager: @unchecked Sendable {
         stateManager.$escapeByDoubleKey
             .sink { [weak self] escapeDouble in
                 self?.engine.config.escapeByDoubleKey = escapeDouble
+            }
+            .store(in: &cancellables)
+
+        stateManager.$activeAppBundleId
+            .sink { [weak self] bundleId in
+                guard let self = self else { return }
+                self.clearSecureFieldLatch()
+                self.needsSecureFieldRefresh = true
+                self.enableManualAccessibilityIfNeeded(for: bundleId)
+            }
+            .store(in: &cancellables)
+
+        stateManager.$autoDisableInPasswordFields
+            .sink { [weak self] enabled in
+                guard let self = self else { return }
+                if !enabled {
+                    self.clearSecureFieldLatch()
+                } else {
+                    self.needsSecureFieldRefresh = true
+                }
             }
             .store(in: &cancellables)
     }
@@ -575,6 +811,7 @@ public final class EventTapManager: @unchecked Sendable {
         if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
             stateMachine.handleMouseDown()
             engine.reset()
+            needsSecureFieldRefresh = true
             return Unmanaged.passUnretained(event)
         }
         
@@ -606,6 +843,7 @@ public final class EventTapManager: @unchecked Sendable {
         // Check for command shortcuts (Cmd+C, Cmd+V, Cmd+A, etc.), Ctrl combinations, or Option combinations
         if flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate) {
             engine.reset()
+            needsSecureFieldRefresh = true
             return Unmanaged.passUnretained(event)
         }
         
@@ -613,12 +851,15 @@ public final class EventTapManager: @unchecked Sendable {
         switch keyCode {
         case 36, 76: // Return, Enter
             engine.reset()
+            needsSecureFieldRefresh = true
             return Unmanaged.passUnretained(event)
         case 48: // Tab
             engine.reset()
+            needsSecureFieldRefresh = true
             return Unmanaged.passUnretained(event)
         case 53: // Escape
             engine.reset()
+            needsSecureFieldRefresh = true
             return Unmanaged.passUnretained(event)
         case 117: // Forward Delete (Delete ⌦ / Fn + Backspace)
             engine.reset()
@@ -630,6 +871,16 @@ public final class EventTapManager: @unchecked Sendable {
             engine.reset()
             return Unmanaged.passUnretained(event)
         case 51: // Backspace (Delete)
+            if stateManager.autoDisableInPasswordFields {
+                if needsSecureFieldRefresh {
+                    refreshFocusedSecureFieldState()
+                    needsSecureFieldRefresh = false
+                }
+                if isFocusedSecureTextField {
+                    engine.reset()
+                    return Unmanaged.passUnretained(event)
+                }
+            }
             if stateManager.currentInputMode == .vietnamese && !stateManager.isBlacklistActive {
                 metricsTracker?.recordVietnameseBackspace(bundleId: stateManager.activeAppBundleId)
                 if let revertDelta = engine.handleBackspaceWithRevertDelta() {
@@ -647,6 +898,19 @@ public final class EventTapManager: @unchecked Sendable {
         // If mode is English or active app is blacklisted, pass key through immediately
         guard stateManager.currentInputMode == .vietnamese, !stateManager.isBlacklistActive else {
             return Unmanaged.passUnretained(event)
+        }
+
+        // Transparent Password Field Bypass (AXSecureTextField + Show-Password latch):
+        // Refreshes lazily ONCE on the first keyDown after focus-boundary events (0 ms on subsequent keys).
+        if stateManager.autoDisableInPasswordFields {
+            if needsSecureFieldRefresh {
+                refreshFocusedSecureFieldState()
+                needsSecureFieldRefresh = false
+            }
+            if isFocusedSecureTextField {
+                engine.reset()
+                return Unmanaged.passUnretained(event)
+            }
         }
         
         // Extract Unicode character from event
