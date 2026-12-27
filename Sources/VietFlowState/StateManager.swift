@@ -348,15 +348,39 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
         }
     }
 
+    public static let defaultDiagnosticDebugAutoDisableSeconds: TimeInterval = 15 * 60
+    public var diagnosticDebugAutoDisableSeconds: TimeInterval = AppStateManager.defaultDiagnosticDebugAutoDisableSeconds
+    private var diagnosticDebugAutoDisableWorkItem: DispatchWorkItem? = nil
+
     @Published public var diagnosticDebugLoggingEnabled: Bool = false {
         didSet {
             settings.diagnosticDebugLoggingEnabled = diagnosticDebugLoggingEnabled
             DiagnosticLogger.shared.isDebugDiagnosticEnabled = diagnosticDebugLoggingEnabled
             saveSettings()
+            if diagnosticDebugLoggingEnabled {
+                scheduleDiagnosticDebugAutoDisable()
+            } else {
+                diagnosticDebugAutoDisableWorkItem?.cancel()
+                diagnosticDebugAutoDisableWorkItem = nil
+            }
             if oldValue != diagnosticDebugLoggingEnabled {
                 DiagnosticLogger.shared.info(.lifecycle, "Debug diagnostic logging set enabled=\(diagnosticDebugLoggingEnabled)")
             }
         }
+    }
+
+    private func scheduleDiagnosticDebugAutoDisable() {
+        diagnosticDebugAutoDisableWorkItem?.cancel()
+        let delay = diagnosticDebugAutoDisableSeconds
+        guard delay > 0 else { return }
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self, self.diagnosticDebugLoggingEnabled else { return }
+            self.diagnosticDebugAutoDisableWorkItem = nil
+            self.diagnosticDebugLoggingEnabled = false
+            DiagnosticLogger.shared.info(.lifecycle, "Auto-disabled debug diagnostic logging after \(Int(delay))s timeout")
+        }
+        diagnosticDebugAutoDisableWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     @Published public var adaptiveLoggedPatternsCount: Int = 0

@@ -1253,7 +1253,7 @@ public struct SettingsView: View {
                         .toggleStyle(.checkbox)
                         .font(.system(size: 11.5))
 
-                    Text("Chỉ ghi sự kiện kỹ thuật (EventTap, quyền Trợ năng, chuyển app, độ trễ). Tuyệt đối không ghi ký tự hay nội dung bạn gõ.")
+                    Text("Chỉ ghi sự kiện kỹ thuật (EventTap, quyền Trợ năng, chuyển app, độ trễ). Tuyệt đối không ghi ký tự hay nội dung bạn gõ. Tự động tắt sau 15 phút để tối ưu hiệu năng.")
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

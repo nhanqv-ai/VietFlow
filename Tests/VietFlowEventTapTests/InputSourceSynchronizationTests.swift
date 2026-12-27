@@ -1440,6 +1440,74 @@ public final class InputSourceSynchronizationTests: TestCase {
         XCTAssertEqual(engine.currentSyllable, "", "Option+letter combinations must reset engine buffer without corrupting preedit")
     }
 
+    // MARK: - Test 45: App-Aware Injection Pacing Profile Classification
+    func test_45_app_aware_injection_pacing_profile_classification() {
+        // Remote Desktop viewers receive remoteDesktop pacing
+        XCTAssertEqual(EventTapManager.injectionPacingProfile(for: "com.teamviewer.TeamViewer"), .remoteDesktop)
+        XCTAssertEqual(EventTapManager.injectionPacingProfile(for: "com.philandro.anydesk"), .remoteDesktop)
+        XCTAssertEqual(EventTapManager.injectionPacingProfile(for: "com.microsoft.rdc.macos"), .remoteDesktop)
+        XCTAssertEqual(EventTapManager.injectionPacingProfile(for: "com.apple.ScreenSharing"), .remoteDesktop)
+
+        // Electron / Chromium IDEs receive electronIDE pacing
+        XCTAssertEqual(EventTapManager.injectionPacingProfile(for: "com.google.antigravity-ide"), .electronIDE)
+        XCTAssertEqual(EventTapManager.injectionPacingProfile(for: "com.microsoft.VSCode"), .electronIDE)
+        XCTAssertEqual(EventTapManager.injectionPacingProfile(for: "com.todesktop.230313mzl4w4u92"), .electronIDE)
+        XCTAssertEqual(EventTapManager.injectionPacingProfile(for: "com.exafunction.windsurf"), .electronIDE)
+
+        // Native macOS apps keep zero-delay .none pacing
+        XCTAssertEqual(EventTapManager.injectionPacingProfile(for: "com.googlecode.iterm2"), .none)
+        XCTAssertEqual(EventTapManager.injectionPacingProfile(for: "com.apple.Safari"), .none)
+        XCTAssertEqual(EventTapManager.injectionPacingProfile(for: "com.apple.Notes"), .none)
+        XCTAssertEqual(EventTapManager.injectionPacingProfile(for: ""), .none)
+
+        // Verify tuned Remote Desktop pacing delays (1.5 / 4.0 / 1.5 / 5.0 ms)
+        XCTAssertEqual(InjectionPacingProfile.remoteDesktop.betweenBackspacesUs, 1_500)
+        XCTAssertEqual(InjectionPacingProfile.remoteDesktop.afterBackspacesUs, 4_000)
+        XCTAssertEqual(InjectionPacingProfile.remoteDesktop.betweenCharsUs, 1_500)
+        XCTAssertEqual(InjectionPacingProfile.remoteDesktop.afterInsertUs, 5_000)
+    }
+
+    // MARK: - Test 46: Chromium & Spotlight Autocomplete Fix Eligibility & Trigger
+    func test_46_chromium_spotlight_autocomplete_fix_eligibility_and_trigger() {
+        XCTAssertTrue(EventTapManager.isAutocompleteFixEligibleApp("com.google.Chrome"))
+        XCTAssertTrue(EventTapManager.isAutocompleteFixEligibleApp("com.brave.Browser"))
+        XCTAssertTrue(EventTapManager.isAutocompleteFixEligibleApp("com.microsoft.edgemac"))
+        XCTAssertTrue(EventTapManager.isAutocompleteFixEligibleApp("company.thebrowser.Browser"))
+        XCTAssertTrue(EventTapManager.isAutocompleteFixEligibleApp("com.apple.Spotlight"))
+
+        XCTAssertFalse(EventTapManager.isAutocompleteFixEligibleApp("com.googlecode.iterm2"))
+        XCTAssertFalse(EventTapManager.isAutocompleteFixEligibleApp("com.apple.Notes"))
+        XCTAssertFalse(EventTapManager.isAutocompleteFixEligibleApp("com.teamviewer.TeamViewer"))
+        XCTAssertFalse(EventTapManager.isAutocompleteFixEligibleApp(""))
+
+        // Verify AXSelectedTextRange > 0 triggers autocomplete fix only on eligible apps
+        let metricsURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ac_fix_test_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: metricsURL) }
+        let tracker = UXMetricsTracker(fileURL: metricsURL, cohort: "test-ac", flushDebounceSeconds: 60.0)
+
+        let tap = EventTapManager(engine: engine, stateManager: stateManager, metricsTracker: tracker)
+        tap.isAppAwarePacingEnabled = false
+        stateManager.handleActiveAppChanged(bundleId: "com.google.Chrome", appName: "Google Chrome")
+        stateManager.currentInputMode = .vietnamese
+
+        // 1. With inline autocomplete selection (length == 6), transforming 'ee' triggers autocomplete fix
+        tap.focusedSelectionLengthProvider = { 6 }
+        engine.reset()
+        _ = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "e"))
+        _ = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "e"))
+
+        // 2. Without selection (length == 0), transforming 'aa' does NOT trigger autocomplete fix
+        tap.focusedSelectionLengthProvider = { 0 }
+        engine.reset()
+        _ = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "a"))
+        _ = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "a"))
+
+        let snap = tracker.currentSnapshot()
+        let chromeBucket = snap.cohorts["test-ac"]?.dailyByApp.values.first?["com.google.Chrome"]
+        XCTAssertEqual(chromeBucket?.transformedDeltas, 2)
+        XCTAssertEqual(chromeBucket?.autocompleteFixCount, 1, "Autocomplete fix must fire ONLY when AXSelectedTextRange.length > 0")
+    }
+
     // MARK: - Test Registry Registration
     public override var allTests: [(name: String, test: () throws -> Void)] {
         return [
@@ -1487,6 +1555,8 @@ public final class InputSourceSynchronizationTests: TestCase {
             ("test_42_event_tap_manager_option_backspace_resets_engine_and_passes_through", test_42_event_tap_manager_option_backspace_resets_engine_and_passes_through),
             ("test_43_event_tap_manager_forward_delete_resets_engine_and_passes_through", test_43_event_tap_manager_forward_delete_resets_engine_and_passes_through),
             ("test_44_event_tap_manager_option_letter_key_resets_engine_and_passes_through", test_44_event_tap_manager_option_letter_key_resets_engine_and_passes_through),
+            ("test_45_app_aware_injection_pacing_profile_classification", test_45_app_aware_injection_pacing_profile_classification),
+            ("test_46_chromium_spotlight_autocomplete_fix_eligibility_and_trigger", test_46_chromium_spotlight_autocomplete_fix_eligibility_and_trigger),
         ]
     }
 }

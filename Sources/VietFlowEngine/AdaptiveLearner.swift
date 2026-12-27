@@ -144,7 +144,7 @@ public struct TypingErrorLogFile: Codable, Sendable {
 }
 
 public final class AdaptiveLearningManager: @unchecked Sendable {
-    public static let shared = AdaptiveLearningManager()
+    public static let shared = AdaptiveLearningManager(metricsTracker: .shared)
 
     /// Single-occurrence (count == 1) entries older than 30 days are automatically pruned on load/sanitize.
     public static let singleOccurrenceTTL: TimeInterval = 30 * 24 * 60 * 60
@@ -163,6 +163,7 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
     public var isSecureEventInputActive: @Sendable () -> Bool
     public var isValidEnglishWord: (@Sendable (String) -> Bool)?
     public var nowProvider: @Sendable () -> Date
+    public var metricsTracker: UXMetricsTracker?
 
     // In-memory data store
     private var entries: [String: TypingErrorEntry] = [:]
@@ -196,13 +197,15 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
             #endif
         },
         isValidEnglishWord: (@Sendable (String) -> Bool)? = nil,
-        nowProvider: @escaping @Sendable () -> Date = { Date() }
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        metricsTracker: UXMetricsTracker? = nil
     ) {
         self.lock = OSAllocatedUnfairLock()
         self.fileURL = fileURL ?? Self.defaultLogFileURL
         self.isSecureEventInputActive = isSecureEventInputActive
         self.isValidEnglishWord = isValidEnglishWord
         self.nowProvider = nowProvider
+        self.metricsTracker = metricsTracker
         loadFromFile()
     }
 
@@ -720,6 +723,7 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
 
             rebuildLookupTablesLocked()
             scheduleSaveLocked()
+            metricsTracker?.recordAdaptiveCorrectionRecorded(category: classification.category)
 
             return entry
         }
@@ -834,6 +838,7 @@ public final class AdaptiveLearningManager: @unchecked Sendable {
 
             rebuildLookupTablesLocked()
             scheduleSaveLocked()
+            metricsTracker?.recordAdaptiveRuleDemoted()
             DiagnosticLogger.shared.info(.adaptive, "Rule demoted via self-healing category=\(category.rawValue) newCount=\(rule.count)")
             return true
         }

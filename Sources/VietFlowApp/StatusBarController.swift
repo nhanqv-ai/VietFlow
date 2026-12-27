@@ -244,6 +244,61 @@ public final class StatusBarController: NSObject {
         menu.addItem(toneSubmenuItem)
         
         menu.addItem(NSMenuItem.separator())
+
+        // AdaptiveLearner Pending Rules Quick Approval (only shown when pending rules exist)
+        stateManager.refreshAdaptiveLearningCounts()
+        let pendingRules = stateManager.adaptivePendingRules
+        if !pendingRules.isEmpty {
+            let pendingSubmenu = NSMenu(title: "Quy tắc chờ duyệt")
+            for rule in pendingRules.prefix(10) {
+                let ruleItem = NSMenuItem(
+                    title: "\(rule.trigger) → \(rule.replacement) (\(rule.count)x)",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                let actionMenu = NSMenu(title: rule.trigger)
+                let approveItem = NSMenuItem(
+                    title: "Duyệt quy tắc này",
+                    action: #selector(approvePendingRuleMenuAction(_:)),
+                    keyEquivalent: ""
+                )
+                approveItem.target = self
+                approveItem.representedObject = rule.id
+                actionMenu.addItem(approveItem)
+
+                let rejectItem = NSMenuItem(
+                    title: "Từ chối",
+                    action: #selector(rejectPendingRuleMenuAction(_:)),
+                    keyEquivalent: ""
+                )
+                rejectItem.target = self
+                rejectItem.representedObject = rule.id
+                actionMenu.addItem(rejectItem)
+
+                ruleItem.submenu = actionMenu
+                pendingSubmenu.addItem(ruleItem)
+            }
+            pendingSubmenu.addItem(NSMenuItem.separator())
+            let openRulesSettingsItem = NSMenuItem(
+                title: "Quản lý trong Cài đặt...",
+                action: #selector(openSettings),
+                keyEquivalent: ""
+            )
+            openRulesSettingsItem.target = self
+            pendingSubmenu.addItem(openRulesSettingsItem)
+
+            let pendingHeader = NSMenuItem(
+                title: "Quy tắc chờ duyệt (\(pendingRules.count))",
+                action: nil,
+                keyEquivalent: ""
+            )
+            pendingHeader.submenu = pendingSubmenu
+            if #available(macOS 11.0, *) {
+                pendingHeader.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
+            }
+            menu.addItem(pendingHeader)
+            menu.addItem(NSMenuItem.separator())
+        }
         
         // Preferences / Settings
         let prefItem = NSMenuItem(
@@ -289,6 +344,18 @@ public final class StatusBarController: NSObject {
     
     @objc private func grantAccessibilityAction() {
         _ = AccessibilityService.shared.resetAndRequestAccessibilityPermission()
+    }
+
+    @objc private func approvePendingRuleMenuAction(_ sender: NSMenuItem) {
+        if let ruleId = sender.representedObject as? String {
+            stateManager.approveAdaptiveRule(id: ruleId)
+        }
+    }
+
+    @objc private func rejectPendingRuleMenuAction(_ sender: NSMenuItem) {
+        if let ruleId = sender.representedObject as? String {
+            stateManager.rejectAdaptiveRule(id: ruleId)
+        }
     }
     
     @objc private func toggleModeMenuAction() {

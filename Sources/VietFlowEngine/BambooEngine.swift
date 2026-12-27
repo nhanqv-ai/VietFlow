@@ -216,6 +216,7 @@ public final class BambooEngine: VietnameseEngineProtocol, @unchecked Sendable {
             if !finishedWord.isEmpty, let learner = adaptiveLearner, learner.isEnabled, learner.hasActiveTypoRules {
                 let lower = finishedWord.lowercased()
                 if let replacement = learner.replacementForPersonalTypo(word: lower) {
+                    learner.metricsTracker?.recordAdaptiveRuleApplied()
                     let casedReplacement = Self.matchCase(source: finishedWord, target: replacement)
                     let fullReplacement = casedReplacement + String(character)
                     let delta = MinimalDiff.calculate(previous: prevDisplay, next: fullReplacement)
@@ -3733,7 +3734,15 @@ public final class BambooEngine: VietnameseEngineProtocol, @unchecked Sendable {
         "coax": ["xõa", "tóc", "cõa"],
         "kerf": ["bờ", "đá", "cây", "rượu", "nhậu", "cặp", "kè"],
         "taxi": ["bãi", "trải", "tãi"],
-        "maxi": ["mê", "nhớ", "yêu", "chờ", "đợi", "cứ", "vẫn", "còn", "thương", "mãi"],
+        "maxi": [
+            "mê", "nhớ", "yêu", "chờ", "đợi", "cứ", "vẫn", "còn", "thương", "mãi",
+            "làm", "nói", "nghĩ", "tìm", "chạy", "gõ", "sửa", "đi", "ngồi", "đọc",
+            "viết", "học", "sống", "chơi", "xem", "dùng", "mở", "tắt", "bị", "không",
+            "sao", "đến", "tận", "suốt", "kéo", "lâu", "chẳng", "chưa", "đã", "giữ",
+            "bám", "theo", "đuổi", "mong", "ngắm", "nhìn", "nghe", "hỏi", "gọi", "khóc",
+            "cười", "buồn", "vui", "mệt", "khổ", "đau", "khó", "chậm", "nhanh", "hết",
+            "rơi", "trôi", "bay", "chảy", "xoay", "quay", "mưa", "gió", "từ", "về"
+        ],
         "worm": ["ướm", "thử", "ưởm"],
         "worms": ["hỏi", "thử", "lời", "ướm"],
         "worn": ["ưỡn", "ngực", "ưởn"],

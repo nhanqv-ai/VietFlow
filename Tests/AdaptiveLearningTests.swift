@@ -18,6 +18,7 @@
 
 import Foundation
 import CoreGraphics
+import os
 import VietFlowEngine
 import VietFlowState
 import VietFlowEngineTests
@@ -1443,6 +1444,117 @@ public final class AdaptiveLearningTests: TestCase {
         XCTAssertEqual(UserDefaults.standard.string(forKey: defaultsKey), testSig, "Successful TCC reset must persist signature marker")
     }
 
+    // MARK: - Test 37: UXMetricsTracker Recording, Immediate Backspace Detection & Persistence
+    func test_37_ux_metrics_tracker_recording_and_persistence() {
+        let metricsURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("vietflow_ux_metrics_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: metricsURL) }
+
+        let mockClock = OSAllocatedUnfairLock<Date>(initialState: Date(timeIntervalSince1970: 1_800_000_000))
+        let tracker = UXMetricsTracker(
+            fileURL: metricsURL,
+            cohort: "test-baseline",
+            appVersion: "1.3.0",
+            appBuild: "158",
+            flushDebounceSeconds: 60.0,
+            nowProvider: { mockClock.withLock { $0 } }
+        )
+
+        let appId = "com.teamviewer.TeamViewer"
+        tracker.recordVietnameseKeystroke(bundleId: appId)
+        tracker.recordVietnameseKeystroke(bundleId: appId)
+        tracker.recordTransformedDelta(bundleId: appId, injectionMs: 4.5, usedPacing: true, usedAutocompleteFix: false, wasLatencySpike: false)
+
+        // Backspace within 0.4s counts as 1 immediate burst; 2nd backspace 0.1s later only increments backspaces (not bursts)
+        mockClock.withLock { $0 = $0.addingTimeInterval(0.4) }
+        tracker.recordVietnameseBackspace(bundleId: appId)
+        mockClock.withLock { $0 = $0.addingTimeInterval(0.1) }
+        tracker.recordVietnameseBackspace(bundleId: appId)
+
+        // Another delta, followed by backspace 2.0s later (outside 1.2s window -> NOT immediate burst)
+        mockClock.withLock { $0 = $0.addingTimeInterval(1.0) }
+        tracker.recordTransformedDelta(bundleId: appId, injectionMs: 12.0, usedPacing: true, usedAutocompleteFix: false, wasLatencySpike: true)
+        mockClock.withLock { $0 = $0.addingTimeInterval(2.0) }
+        tracker.recordVietnameseBackspace(bundleId: appId)
+
+        tracker.recordEventTapTimeout(bundleId: appId)
+        tracker.recordAdaptiveCorrectionRecorded(category: .imeFriction)
+        tracker.recordAdaptiveRuleApplied()
+        tracker.recordAdaptiveRuleDemoted()
+        tracker.flushSync()
+
+        // Reload from disk and verify all metrics persisted accurately
+        let reloaded = UXMetricsTracker(fileURL: metricsURL, cohort: "test-baseline")
+        let snap = reloaded.currentSnapshot()
+        guard let cohortData = snap.cohorts["test-baseline"],
+              let dayMap = cohortData.dailyByApp.values.first,
+              let bucket = dayMap[appId],
+              let globalBucket = dayMap["global"] else {
+            XCTFail("Expected persisted UXMetrics buckets for test-baseline")
+            return
+        }
+
+        XCTAssertEqual(bucket.totalKeystrokes, 2)
+        XCTAssertEqual(bucket.transformedDeltas, 2)
+        XCTAssertEqual(bucket.backspaces, 3)
+        XCTAssertEqual(bucket.immediateBackspaceBurstsAfterDelta, 1, "Only the first backspace burst within 1.2s after a delta should count once")
+        XCTAssertEqual(bucket.pacingAppliedCount, 2)
+        XCTAssertEqual(bucket.autocompleteFixCount, 0)
+        XCTAssertEqual(bucket.latencySpikesOver10ms, 1)
+        XCTAssertEqual(bucket.eventTapTimeouts, 1)
+        XCTAssertEqual(bucket.injectionLatencyCount, 2)
+        XCTAssertEqual(bucket.injectionLatencyMaxMs, 12.0)
+        XCTAssertEqual(globalBucket.imeFrictionRecorded, 1)
+        XCTAssertEqual(globalBucket.adaptiveAppliedCount, 1)
+        XCTAssertEqual(globalBucket.adaptiveDemotedCount, 1)
+    }
+
+    // MARK: - Test 38: Phase 2 UX — Expanded maxi Collocations & Debug Auto-Disable Timer
+    func test_38_phase2_maxi_collocations_and_debug_auto_disable() {
+        let eng = BambooEngine(
+            config: EngineConfig(inputMethod: .telex, tonePlacement: .modern, autoCorrectEnglish: true, escapeByDoubleKey: true)
+        )
+
+        // Expanded Vietnamese contexts for "maxi" -> "mãi"
+        let vnPairs: [(String, String)] = [
+            ("gox maxi", "gõ mãi"),
+            ("suwar maxi", "sửa mãi"),
+            ("timf maxi", "tìm mãi"),
+            ("lamf maxi", "làm mãi"),
+            ("chayj maxi", "chạy mãi"),
+            ("nghix maxi", "nghĩ mãi"),
+            ("sao maxi", "sao mãi"),
+            ("khoong maxi", "không mãi"),
+            ("nhows maxi", "nhớ mãi"),
+            ("thuwowng maxi", "thương mãi"),
+        ]
+        for (input, expected) in vnPairs {
+            eng.reset()
+            XCTAssertEqual(typeString(input, into: eng).output, expected, "Expected Vietnamese collocation '\(input)' -> '\(expected)'")
+        }
+
+        // Preserve English "maxi" standalone and after English words
+        eng.reset()
+        XCTAssertEqual(typeString("ajax maxi", into: eng).output, "ajax maxi")
+        eng.reset()
+        XCTAssertEqual(typeString("maxi dress", into: eng).output, "maxi dress")
+
+        // Verify Debug Diagnostic auto-disable timer turns flag back off automatically
+        let state = AppStateManager.shared
+        let prevDelay = state.diagnosticDebugAutoDisableSeconds
+        defer {
+            state.diagnosticDebugAutoDisableSeconds = prevDelay
+            state.diagnosticDebugLoggingEnabled = false
+        }
+        state.diagnosticDebugAutoDisableSeconds = 0.08
+        state.diagnosticDebugLoggingEnabled = true
+        XCTAssertTrue(state.diagnosticDebugLoggingEnabled)
+        XCTAssertTrue(DiagnosticLogger.shared.isDebugDiagnosticEnabled)
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+        XCTAssertFalse(state.diagnosticDebugLoggingEnabled, "Debug diagnostic logging must auto-disable after timeout")
+        XCTAssertFalse(DiagnosticLogger.shared.isDebugDiagnosticEnabled)
+    }
+
     // MARK: - Registration of All Tests
     public override var allTests: [(name: String, test: TestMethod)] {
         return [
@@ -1482,6 +1594,8 @@ public final class AdaptiveLearningTests: TestCase {
             ("test_34_bamboo_engine_ddayff_and_ddeef_fixes", test_34_bamboo_engine_ddayff_and_ddeef_fixes),
             ("test_35_diagnostic_logger_rotation_debug_gate_and_privacy", test_35_diagnostic_logger_rotation_debug_gate_and_privacy),
             ("test_36_event_tap_timeout_resets_buffer_and_tcc_marker", test_36_event_tap_timeout_resets_buffer_and_tcc_marker),
+            ("test_37_ux_metrics_tracker_recording_and_persistence", test_37_ux_metrics_tracker_recording_and_persistence),
+            ("test_38_phase2_maxi_collocations_and_debug_auto_disable", test_38_phase2_maxi_collocations_and_debug_auto_disable),
         ]
     }
 }
