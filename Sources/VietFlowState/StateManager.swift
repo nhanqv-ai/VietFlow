@@ -104,6 +104,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var lastUpdateCheckDate: Date?
     public var adaptiveLearningEnabled: Bool
     public var diagnosticDebugLoggingEnabled: Bool
+    public var autoDisableInPasswordFields: Bool
     
     public static let `default` = AppSettings()
     
@@ -123,7 +124,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         automaticallyCheckForUpdates: Bool = true,
         lastUpdateCheckDate: Date? = nil,
         adaptiveLearningEnabled: Bool = true,
-        diagnosticDebugLoggingEnabled: Bool = false
+        diagnosticDebugLoggingEnabled: Bool = false,
+        autoDisableInPasswordFields: Bool = true
     ) {
         self.inputMode = inputMode
         self.inputMethod = inputMethod
@@ -141,6 +143,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.lastUpdateCheckDate = lastUpdateCheckDate
         self.adaptiveLearningEnabled = adaptiveLearningEnabled
         self.diagnosticDebugLoggingEnabled = diagnosticDebugLoggingEnabled
+        self.autoDisableInPasswordFields = autoDisableInPasswordFields
     }
     
     public mutating func resetToDefaults() {
@@ -164,6 +167,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case lastUpdateCheckDate
         case adaptiveLearningEnabled
         case diagnosticDebugLoggingEnabled
+        case autoDisableInPasswordFields
     }
     
     public init(from decoder: Decoder) throws {
@@ -184,6 +188,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.lastUpdateCheckDate = try container.decodeIfPresent(Date.self, forKey: .lastUpdateCheckDate)
         self.adaptiveLearningEnabled = try container.decodeIfPresent(Bool.self, forKey: .adaptiveLearningEnabled) ?? true
         self.diagnosticDebugLoggingEnabled = try container.decodeIfPresent(Bool.self, forKey: .diagnosticDebugLoggingEnabled) ?? false
+        self.autoDisableInPasswordFields = try container.decodeIfPresent(Bool.self, forKey: .autoDisableInPasswordFields) ?? true
     }
 }
 
@@ -345,6 +350,13 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
             settings.adaptiveLearningEnabled = adaptiveLearningEnabled
             saveSettings()
             AdaptiveLearningManager.shared.isEnabled = adaptiveLearningEnabled
+        }
+    }
+
+    @Published public var autoDisableInPasswordFields: Bool = true {
+        didSet {
+            settings.autoDisableInPasswordFields = autoDisableInPasswordFields
+            saveSettings()
         }
     }
 
@@ -944,6 +956,7 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
         userDefaults.set(lastUpdateCheckDate, forKey: "lastUpdateCheckDate")
         userDefaults.set(adaptiveLearningEnabled, forKey: "adaptiveLearningEnabled")
         userDefaults.set(diagnosticDebugLoggingEnabled, forKey: "diagnosticDebugLoggingEnabled")
+        userDefaults.set(autoDisableInPasswordFields, forKey: "autoDisableInPasswordFields")
         
         userDefaults.set(customKeyCombo.keyCode, forKey: "customKeyComboKeyCode")
         userDefaults.set(customKeyCombo.carbonModifiers, forKey: "customKeyComboModifiers")
@@ -975,6 +988,7 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
             self.lastUpdateCheckDate = loaded.lastUpdateCheckDate
             self.adaptiveLearningEnabled = loaded.adaptiveLearningEnabled
             self.diagnosticDebugLoggingEnabled = loaded.diagnosticDebugLoggingEnabled
+            self.autoDisableInPasswordFields = loaded.autoDisableInPasswordFields
             AdaptiveLearningManager.shared.isEnabled = loaded.adaptiveLearningEnabled
             DiagnosticLogger.shared.isDebugDiagnosticEnabled = loaded.diagnosticDebugLoggingEnabled
             refreshAdaptiveLearningCounts()
@@ -1039,6 +1053,11 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
             } else {
                 diagnosticDebugLoggingEnabled = false
             }
+            if userDefaults.object(forKey: "autoDisableInPasswordFields") != nil {
+                autoDisableInPasswordFields = userDefaults.bool(forKey: "autoDisableInPasswordFields")
+            } else {
+                autoDisableInPasswordFields = true
+            }
             AdaptiveLearningManager.shared.isEnabled = adaptiveLearningEnabled
             DiagnosticLogger.shared.isDebugDiagnosticEnabled = diagnosticDebugLoggingEnabled
             refreshAdaptiveLearningCounts()
@@ -1059,7 +1078,8 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
                 automaticallyCheckForUpdates: automaticallyCheckForUpdates,
                 lastUpdateCheckDate: lastUpdateCheckDate,
                 adaptiveLearningEnabled: adaptiveLearningEnabled,
-                diagnosticDebugLoggingEnabled: diagnosticDebugLoggingEnabled
+                diagnosticDebugLoggingEnabled: diagnosticDebugLoggingEnabled,
+                autoDisableInPasswordFields: autoDisableInPasswordFields
             )
         }
         
@@ -1110,6 +1130,7 @@ public final class AppStateManager: ObservableObject, @unchecked Sendable {
         lastUpdateCheckDate = settings.lastUpdateCheckDate
         adaptiveLearningEnabled = settings.adaptiveLearningEnabled
         diagnosticDebugLoggingEnabled = settings.diagnosticDebugLoggingEnabled
+        autoDisableInPasswordFields = settings.autoDisableInPasswordFields
         AdaptiveLearningManager.shared.isEnabled = settings.adaptiveLearningEnabled
         DiagnosticLogger.shared.isDebugDiagnosticEnabled = settings.diagnosticDebugLoggingEnabled
         refreshAdaptiveLearningCounts()

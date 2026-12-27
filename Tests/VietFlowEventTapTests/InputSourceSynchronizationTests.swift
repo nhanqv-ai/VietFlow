@@ -1508,6 +1508,125 @@ public final class InputSourceSynchronizationTests: TestCase {
         XCTAssertEqual(chromeBucket?.autocompleteFixCount, 1, "Autocomplete fix must fire ONLY when AXSelectedTextRange.length > 0")
     }
 
+    // MARK: - Test 47: Password Field Auto-Bypass, Show-Password Latch, Restore & Setting Toggle
+    func test_47_password_field_auto_bypass_show_password_latch_and_restore() {
+        XCTAssertTrue(EventTapManager.isManualAccessibilityApp("com.google.Chrome"))
+        XCTAssertTrue(EventTapManager.isManualAccessibilityApp("com.google.antigravity-ide"))
+        XCTAssertTrue(EventTapManager.isManualAccessibilityApp("com.microsoft.VSCode"))
+        XCTAssertTrue(EventTapManager.isManualAccessibilityApp("com.tinyspeck.slackmacgap"))
+        XCTAssertFalse(EventTapManager.isManualAccessibilityApp("com.apple.Notes"))
+
+        let metricsURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("pw_bypass_test_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: metricsURL) }
+        let tracker = UXMetricsTracker(fileURL: metricsURL, cohort: "test-pw", flushDebounceSeconds: 60.0)
+
+        let tap = EventTapManager(engine: engine, stateManager: stateManager, metricsTracker: tracker)
+        tap.isAppAwarePacingEnabled = false
+        stateManager.handleActiveAppChanged(bundleId: "com.google.Chrome", appName: "Google Chrome")
+        stateManager.currentInputMode = .vietnamese
+        stateManager.autoDisableInPasswordFields = true
+
+        let pwElementToken = NSObject()
+        let otherElementToken = NSObject()
+        let pwFrame = CGRect(x: 100, y: 200, width: 300, height: 36)
+        let otherFrame = CGRect(x: 100, y: 120, width: 300, height: 36)
+
+        var currentSnapshot: FocusedFieldSnapshot? = FocusedFieldSnapshot(
+            isSecureTextField: true,
+            isTextField: true,
+            pid: 4242,
+            elementIdentity: pwElementToken,
+            frame: pwFrame
+        )
+        var queryCount = 0
+        tap.focusedFieldSnapshotProvider = {
+            queryCount += 1
+            return currentSnapshot
+        }
+
+        // 1. Click into password field and type "aa" -> must bypass completely from character #1 (no Vietnamese transform, 0 metrics recorded)
+        let clickEvent = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
+        _ = tap.handleEvent(type: .leftMouseDown, event: clickEvent)
+        queryCount = 0
+
+        let res1 = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "a"))
+        let res2 = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "a"))
+        XCTAssertNotNil(res1, "1st password char must pass through untouched")
+        XCTAssertNotNil(res2, "2nd password char must pass through untouched without turning 'aa' into 'â'")
+        XCTAssertTrue(tap.isFocusedSecureTextField)
+        XCTAssertEqual(engine.currentSyllable, "", "Engine buffer must stay empty inside password field")
+        XCTAssertEqual(queryCount, 1, "AXFocusedUIElement must only be queried ONCE on the first keyDown after focus change (0ms on subsequent keys)")
+        XCTAssertEqual(stateManager.currentInputMode, .vietnamese, "Transparent bypass must preserve app [V] mode")
+
+        // 2. User clicks "Show Password" eye icon (same element / same frame switches to non-secure type="text"):
+        //    must KEEP password protection active!
+        currentSnapshot = FocusedFieldSnapshot(
+            isSecureTextField: false,
+            isTextField: true,
+            pid: 4242,
+            elementIdentity: pwElementToken,
+            frame: pwFrame
+        )
+        _ = tap.handleEvent(type: .leftMouseDown, event: clickEvent)
+        let resShowPw1 = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "d"))
+        let resShowPw2 = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "d"))
+        XCTAssertNotNil(resShowPw1)
+        XCTAssertNotNil(resShowPw2, "Toggling Show Password on same input must keep Vietnamese disabled")
+        XCTAssertTrue(tap.isFocusedSecureTextField)
+
+        // 3. Even if Chromium recreates AXNode with a different object identity on the exact same geometry, frame match keeps protection
+        currentSnapshot = FocusedFieldSnapshot(
+            isSecureTextField: false,
+            isTextField: true,
+            pid: 4242,
+            elementIdentity: NSObject(),
+            frame: CGRect(x: 101, y: 200, width: 300, height: 36)
+        )
+        _ = tap.handleEvent(type: .leftMouseDown, event: clickEvent)
+        _ = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "e"))
+        XCTAssertTrue(tap.isFocusedSecureTextField, "Same PID + matching input geometry must preserve Show-Password latch")
+
+        // Verify zero password keystrokes were logged to UXMetricsTracker
+        XCTAssertNil(tracker.currentSnapshot().cohorts["test-pw"], "Password field keystrokes must never be recorded in UXMetricsTracker")
+
+        // 4. User Tabs to a DIFFERENT normal text field -> protection clears and Vietnamese immediately resumes
+        currentSnapshot = FocusedFieldSnapshot(
+            isSecureTextField: false,
+            isTextField: true,
+            pid: 4242,
+            elementIdentity: otherElementToken,
+            frame: otherFrame
+        )
+        let tabEvent = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true)!
+        tabEvent.flags = []
+        _ = tap.handleEvent(type: .keyDown, event: tabEvent)
+
+        _ = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "a"))
+        _ = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "a"))
+        XCTAssertFalse(tap.isFocusedSecureTextField, "Moving to another field must clear secure-field latch")
+        XCTAssertEqual(engine.currentSyllable, "â", "Vietnamese typing must immediately resume in normal text field")
+
+        // 5. Disabling the setting turns off password field bypass
+        stateManager.autoDisableInPasswordFields = false
+        currentSnapshot = FocusedFieldSnapshot(
+            isSecureTextField: true,
+            isTextField: true,
+            pid: 4242,
+            elementIdentity: pwElementToken,
+            frame: pwFrame
+        )
+        _ = tap.handleEvent(type: .leftMouseDown, event: clickEvent)
+        engine.reset()
+        _ = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "a"))
+        _ = tap.handleEvent(type: .keyDown, event: createKeyDownEvent(character: "a"))
+        XCTAssertFalse(tap.isFocusedSecureTextField)
+        XCTAssertEqual(engine.currentSyllable, "â")
+
+        // Verify resetToDefaults restores autoDisableInPasswordFields to true
+        stateManager.resetToDefaults()
+        XCTAssertTrue(stateManager.autoDisableInPasswordFields)
+    }
+
     // MARK: - Test Registry Registration
     public override var allTests: [(name: String, test: () throws -> Void)] {
         return [
@@ -1557,6 +1676,7 @@ public final class InputSourceSynchronizationTests: TestCase {
             ("test_44_event_tap_manager_option_letter_key_resets_engine_and_passes_through", test_44_event_tap_manager_option_letter_key_resets_engine_and_passes_through),
             ("test_45_app_aware_injection_pacing_profile_classification", test_45_app_aware_injection_pacing_profile_classification),
             ("test_46_chromium_spotlight_autocomplete_fix_eligibility_and_trigger", test_46_chromium_spotlight_autocomplete_fix_eligibility_and_trigger),
+            ("test_47_password_field_auto_bypass_show_password_latch_and_restore", test_47_password_field_auto_bypass_show_password_latch_and_restore),
         ]
     }
 }
