@@ -1627,6 +1627,55 @@ public final class InputSourceSynchronizationTests: TestCase {
         XCTAssertTrue(stateManager.autoDisableInPasswordFields)
     }
 
+    // MARK: - Test 48: Chromium AXEnhancedUserInterface Fallback vs Electron AXManualAccessibility
+    func test_48_chromium_enhanced_ui_fallback_and_electron_manual_accessibility() {
+        let tap = EventTapManager(engine: engine, stateManager: stateManager)
+        var calls: [(pid: pid_t, attr: String)] = []
+
+        // 1. Google Chrome returns .attributeUnsupported (-25205) for AXManualAccessibility -> must fallback to AXEnhancedUserInterface
+        tap.frontmostAppProvider = { ("com.google.Chrome", 3487) }
+        tap.accessibilityAttributeSetter = { pid, attr in
+            calls.append((pid, attr))
+            return (attr == "AXEnhancedUserInterface") ? .success : .attributeUnsupported
+        }
+        XCTAssertTrue(tap.enableManualAccessibilityIfNeeded(for: "com.google.Chrome"))
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls[0].attr, "AXManualAccessibility")
+        XCTAssertEqual(calls[1].attr, "AXEnhancedUserInterface")
+
+        // Repeated call for same PID is cached (0 redundant AX calls)
+        XCTAssertFalse(tap.enableManualAccessibilityIfNeeded(for: "com.google.Chrome"))
+        XCTAssertEqual(calls.count, 2)
+
+        // 2. Electron (Antigravity IDE) succeeds on AXManualAccessibility -> must NOT fall back to AXEnhancedUserInterface
+        calls.removeAll()
+        tap.frontmostAppProvider = { ("com.google.antigravity-ide", 67512) }
+        tap.accessibilityAttributeSetter = { pid, attr in
+            calls.append((pid, attr))
+            return (attr == "AXManualAccessibility") ? .success : .failure
+        }
+        XCTAssertTrue(tap.enableManualAccessibilityIfNeeded(for: "com.google.antigravity-ide"))
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls[0].attr, "AXManualAccessibility")
+
+        // 3. When both fail (e.g. Accessibility not yet granted), PID is NOT cached so retry succeeds later
+        calls.removeAll()
+        tap.frontmostAppProvider = { ("com.google.Chrome", 9999) }
+        tap.accessibilityAttributeSetter = { pid, attr in
+            calls.append((pid, attr))
+            return .apiDisabled
+        }
+        XCTAssertFalse(tap.enableManualAccessibilityIfNeeded(for: "com.google.Chrome"))
+        XCTAssertEqual(calls.count, 2)
+
+        tap.accessibilityAttributeSetter = { pid, attr in
+            calls.append((pid, attr))
+            return (attr == "AXEnhancedUserInterface") ? .success : .attributeUnsupported
+        }
+        XCTAssertTrue(tap.enableManualAccessibilityIfNeeded(for: "com.google.Chrome"))
+        XCTAssertEqual(calls.count, 4)
+    }
+
     // MARK: - Test Registry Registration
     public override var allTests: [(name: String, test: () throws -> Void)] {
         return [
@@ -1677,6 +1726,7 @@ public final class InputSourceSynchronizationTests: TestCase {
             ("test_45_app_aware_injection_pacing_profile_classification", test_45_app_aware_injection_pacing_profile_classification),
             ("test_46_chromium_spotlight_autocomplete_fix_eligibility_and_trigger", test_46_chromium_spotlight_autocomplete_fix_eligibility_and_trigger),
             ("test_47_password_field_auto_bypass_show_password_latch_and_restore", test_47_password_field_auto_bypass_show_password_latch_and_restore),
+            ("test_48_chromium_enhanced_ui_fallback_and_electron_manual_accessibility", test_48_chromium_enhanced_ui_fallback_and_electron_manual_accessibility),
         ]
     }
 }
