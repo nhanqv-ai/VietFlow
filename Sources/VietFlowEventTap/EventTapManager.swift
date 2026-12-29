@@ -158,21 +158,56 @@ public final class EventTapManager: @unchecked Sendable {
             || lower.hasPrefix("com.github.electron")
     }
 
-    private func enableManualAccessibilityIfNeeded(for bundleId: String) {
-        guard Self.isManualAccessibilityApp(bundleId),
-              let frontApp = NSWorkspace.shared.frontmostApplication,
-              frontApp.bundleIdentifier == bundleId else {
-            return
+    /// Injectable Accessibility attribute setter for Chromium/Electron tree activation (used by unit tests).
+    public var accessibilityAttributeSetter: (_ pid: pid_t, _ attribute: String) -> AXError = { pid, attribute in
+        let appElement = AXUIElementCreateApplication(pid)
+        return AXUIElementSetAttributeValue(appElement, attribute as CFString, kCFBooleanTrue)
+    }
+
+    /// Injectable frontmost application provider for Chromium/Electron Accessibility activation (used by unit tests).
+    public var frontmostAppProvider: () -> (bundleId: String, pid: pid_t)? = {
+        guard let frontApp = NSWorkspace.shared.frontmostApplication,
+              let bundleId = frontApp.bundleIdentifier else {
+            return nil
         }
-        let pid = frontApp.processIdentifier
-        guard pid > 0, !manualAccessibilityEnabledPIDs.contains(pid) else { return }
-        manualAccessibilityEnabledPIDs.insert(pid)
+        return (bundleId, frontApp.processIdentifier)
+    }
+
+    @discardableResult
+    public func enableManualAccessibilityIfNeeded(for bundleId: String) -> Bool {
+        guard Self.isManualAccessibilityApp(bundleId),
+              let front = frontmostAppProvider(),
+              front.bundleId == bundleId else {
+            return false
+        }
+        let pid = front.pid
+        guard pid > 0, !manualAccessibilityEnabledPIDs.contains(pid) else { return false }
+
+        // 1. Electron apps support AXManualAccessibility cleanly without VoiceOver side effects.
+        let manualStatus = accessibilityAttributeSetter(pid, "AXManualAccessibility")
+        if manualStatus == .success {
+            recordManualAccessibilityEnabled(pid: pid)
+            DiagnosticLogger.shared.info(.accessibility, "Enabled AXManualAccessibility pid=\(pid) app=\(bundleId)")
+            return true
+        }
+
+        // 2. Vanilla Chromium browsers (Chrome, Brave, Edge, Arc, Vivaldi, Opera) return
+        //    kAXErrorAttributeUnsupported (-25205) for AXManualAccessibility and require AXEnhancedUserInterface.
+        let enhancedStatus = accessibilityAttributeSetter(pid, "AXEnhancedUserInterface")
+        if enhancedStatus == .success {
+            recordManualAccessibilityEnabled(pid: pid)
+            DiagnosticLogger.shared.info(.accessibility, "Enabled AXEnhancedUserInterface fallback pid=\(pid) app=\(bundleId)")
+            return true
+        }
+
+        return false
+    }
+
+    private func recordManualAccessibilityEnabled(pid: pid_t) {
         if manualAccessibilityEnabledPIDs.count > 64 {
             manualAccessibilityEnabledPIDs.removeAll(keepingCapacity: true)
-            manualAccessibilityEnabledPIDs.insert(pid)
         }
-        let appElement = AXUIElementCreateApplication(pid)
-        AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        manualAccessibilityEnabledPIDs.insert(pid)
     }
 
     /// Queries the focused UI element's role, subrole (`AXSecureTextField`), PID, and geometry.
@@ -252,6 +287,8 @@ public final class EventTapManager: @unchecked Sendable {
             clearSecureFieldLatch()
             return
         }
+
+        _ = enableManualAccessibilityIfNeeded(for: stateManager.activeAppBundleId)
 
         let previous = isFocusedSecureTextField
         guard let snapshot = focusedFieldSnapshotProvider() else {
