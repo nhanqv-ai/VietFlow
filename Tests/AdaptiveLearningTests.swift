@@ -1555,6 +1555,39 @@ public final class AdaptiveLearningTests: TestCase {
         XCTAssertFalse(DiagnosticLogger.shared.isDebugDiagnosticEnabled)
     }
 
+    // MARK: - Test 39: Expanded Vietnamese Collocations for "keso" -> "kéo" & Romaji Preservation
+    func test_39_keso_vietnamese_collocation_and_romaji_preservation() {
+        let eng = BambooEngine(
+            config: EngineConfig(inputMethod: .telex, tonePlacement: .modern, autoCorrectEnglish: true, escapeByDoubleKey: true)
+        )
+
+        let vnPairs: [(String, String)] = [
+            ("tooi keso", "tôi kéo"),
+            ("thwr keso", "thử kéo"),
+            ("muoons keso", "muốn kéo"),
+            ("caanf keso", "cần kéo"),
+            ("ddeer keso", "để kéo"),
+            ("giuwax", "giữa"),
+            ("giuwx keso", "giữ kéo"),
+            ("chuootj keso", "chuột kéo"),
+            ("thanh keso", "thanh kéo"),
+            ("khoong keso", "không kéo"),
+            ("ddax keso", "đã kéo"),
+            ("vuwaf keso", "vừa kéo"),
+            ("cais keso", "cái kéo"),
+        ]
+        for (input, expected) in vnPairs {
+            eng.reset()
+            XCTAssertEqual(typeString(input, into: eng).output, expected, "Expected Vietnamese collocation '\(input)' -> '\(expected)'")
+        }
+
+        // Preserve Japanese Romaji "keso" standalone and after Romaji tokens
+        eng.reset()
+        XCTAssertEqual(typeString("yuso keso", into: eng).output, "yuso keso")
+        eng.reset()
+        XCTAssertEqual(typeString("keso", into: eng).output, "keso")
+    }
+
     // MARK: - Registration of All Tests
     public override var allTests: [(name: String, test: TestMethod)] {
         return [
@@ -1596,6 +1629,7 @@ public final class AdaptiveLearningTests: TestCase {
             ("test_36_event_tap_timeout_resets_buffer_and_tcc_marker", test_36_event_tap_timeout_resets_buffer_and_tcc_marker),
             ("test_37_ux_metrics_tracker_recording_and_persistence", test_37_ux_metrics_tracker_recording_and_persistence),
             ("test_38_phase2_maxi_collocations_and_debug_auto_disable", test_38_phase2_maxi_collocations_and_debug_auto_disable),
+            ("test_39_keso_vietnamese_collocation_and_romaji_preservation", test_39_keso_vietnamese_collocation_and_romaji_preservation),
         ]
     }
 }
